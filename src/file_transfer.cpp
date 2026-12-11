@@ -221,6 +221,7 @@ bool FileTransferSender::next_frame(Frame& frame, bool& finished, std::string& e
         frame.payload = std::move(payload);
         done_pending_ = false;
         active_ = false;
+        files_.clear();
         finished = true;
         return true;
     }
