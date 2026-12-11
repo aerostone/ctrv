@@ -1,6 +1,6 @@
 #include "ctrv/file_transfer.hpp"
 
-#include <cassert>
+#include "test_check.hpp"
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -39,31 +39,31 @@ int main() {
         (root / "source-b" / "same.bin").u8string(),
         (root / "source-b" / "empty.dat").u8string(),
     };
-    assert(sender.begin(sources, identity, 77, error));
+    CHECK(sender.begin(sources, identity, 77, error));
 
     ctrv::FileTransferReceiver receiver;
     bool have_manifest = false;
     bool finished = false;
     while (!finished) {
         ctrv::Frame frame;
-        assert(sender.next_frame(frame, finished, error));
+        CHECK(sender.next_frame(frame, finished, error));
         if (frame.type == ctrv::MessageType::FileManifest) {
-            assert(receiver.begin(frame, (root / "cache").u8string(), 5, error));
+            CHECK(receiver.begin(frame, (root / "cache").u8string(), 5, error));
             have_manifest = true;
         } else if (frame.type == ctrv::MessageType::FileChunk) {
-            assert(receiver.append(frame, error));
+            CHECK(receiver.append(frame, error));
         } else if (frame.type == ctrv::MessageType::TransferDone) {
             std::vector<std::string> received;
             bool update_clipboard = false;
-            assert(receiver.finish(frame, received, update_clipboard, error));
-            assert(update_clipboard && received.size() == sources.size());
-            assert(read_all(fs::u8path(received[0])) == content);
-            assert(read_all(fs::u8path(received[1])) == "second");
-            assert(read_all(fs::u8path(received[2])).empty());
-            assert(received[0] != received[1]);
+            CHECK(receiver.finish(frame, received, update_clipboard, error));
+            CHECK(update_clipboard && received.size() == sources.size());
+            CHECK(read_all(fs::u8path(received[0])) == content);
+            CHECK(read_all(fs::u8path(received[1])) == "second");
+            CHECK(read_all(fs::u8path(received[2])).empty());
+            CHECK(received[0] != received[1]);
         }
     }
-    assert(have_manifest);
+    CHECK(have_manifest);
     fs::remove_all(root);
     return 0;
 }

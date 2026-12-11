@@ -1,15 +1,15 @@
 #include "ctrv/protocol.hpp"
 
-#include <cassert>
+#include "test_check.hpp"
 #include <cstdint>
 #include <vector>
 
 int main() {
     const std::uint8_t check[] = {'1','2','3','4','5','6','7','8','9'};
     const auto whole_crc = ctrv::crc32(check, sizeof(check));
-    assert(whole_crc == 3421780262u);
+    CHECK(whole_crc == 3421780262u);
     const auto first_crc = ctrv::crc32(check, 4);
-    assert(ctrv::crc32(check + 4, sizeof(check) - 4, first_crc) == whole_crc);
+    CHECK(ctrv::crc32(check + 4, sizeof(check) - 4, first_crc) == whole_crc);
 
     ctrv::Frame sent;
     sent.type = ctrv::MessageType::Text;
@@ -19,7 +19,7 @@ int main() {
     sent.payload = {'A', 0, 'B', 0, 'C'};
 
     const auto wire = ctrv::encode_frame(sent);
-    assert(!wire.empty() && wire.back() == 0);
+    CHECK(!wire.empty() && wire.back() == 0);
 
     ctrv::StreamDecoder decoder;
     std::vector<ctrv::Frame> decoded;
@@ -27,24 +27,24 @@ int main() {
         auto frames = decoder.feed(&wire[i], 1);
         decoded.insert(decoded.end(), frames.begin(), frames.end());
     }
-    assert(decoded.size() == 1);
-    assert(decoded[0].type == sent.type);
-    assert(decoded[0].event_id == sent.event_id);
-    assert(decoded[0].sequence == sent.sequence);
-    assert(decoded[0].device_id == sent.device_id);
-    assert(decoded[0].payload == sent.payload);
+    CHECK(decoded.size() == 1);
+    CHECK(decoded[0].type == sent.type);
+    CHECK(decoded[0].event_id == sent.event_id);
+    CHECK(decoded[0].sequence == sent.sequence);
+    CHECK(decoded[0].device_id == sent.device_id);
+    CHECK(decoded[0].payload == sent.payload);
 
     auto corrupted = wire;
     corrupted[corrupted.size() / 2] ^= 0x40;
     auto rejected = decoder.feed(corrupted.data(), corrupted.size());
-    assert(rejected.empty());
+    CHECK(rejected.empty());
 
     auto recovered = decoder.feed(wire.data(), wire.size());
-    assert(recovered.size() == 1);
-    assert(recovered[0].payload == sent.payload);
+    CHECK(recovered.size() == 1);
+    CHECK(recovered[0].payload == sent.payload);
 
     auto too_large = sent;
     too_large.payload.resize(ctrv::kMaxPayloadSize + 1);
-    assert(ctrv::encode_frame(too_large).empty());
+    CHECK(ctrv::encode_frame(too_large).empty());
     return 0;
 }

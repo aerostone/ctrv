@@ -1,6 +1,6 @@
 #include "ctrv/config.hpp"
 
-#include <cassert>
+#include "test_check.hpp"
 #include <filesystem>
 #include <string>
 
@@ -15,21 +15,21 @@ int main() {
     expected.autostart = true;
     expected.tray = false;
     std::string error;
-    assert(ctrv::save_config(path.u8string(), expected, error));
+    CHECK(ctrv::save_config(path.u8string(), expected, error));
 
     ctrv::AppConfig loaded;
     bool found = false;
-    assert(ctrv::load_config(path.u8string(), loaded, found, error));
-    assert(found);
-    assert(loaded.serial.device == expected.serial.device);
-    assert(loaded.serial.baud_rate == expected.serial.baud_rate);
-    assert(loaded.serial.flow_control == expected.serial.flow_control);
-    assert(loaded.cache_dir == expected.cache_dir);
-    assert(loaded.autostart && !loaded.tray);
+    CHECK(ctrv::load_config(path.u8string(), loaded, found, error));
+    CHECK(found);
+    CHECK(loaded.serial.device == expected.serial.device);
+    CHECK(loaded.serial.baud_rate == expected.serial.baud_rate);
+    CHECK(loaded.serial.flow_control == expected.serial.flow_control);
+    CHECK(loaded.cache_dir == expected.cache_dir);
+    CHECK(loaded.autostart && !loaded.tray);
 
     std::filesystem::remove(path);
     loaded = {};
-    assert(ctrv::load_config(path.u8string(), loaded, found, error));
-    assert(!found);
+    CHECK(ctrv::load_config(path.u8string(), loaded, found, error));
+    CHECK(!found);
     return 0;
 }
