@@ -4,7 +4,7 @@ CTRV 是一个 Windows 与 Linux X11 之间的串口剪贴板桥接程序。两�
 
 ## 当前状态
 
-当前开发版包含串口读写、握手、文本同步、分块文件传输、帧确认与有限重试，以及 Windows/X11 剪贴板适配。新增用户配置文件、最小系统托盘和登录自启动。Linux 可在 X11 会话中构建运行。Windows 后端尚未在 Windows 工具链上编译验证。Wayland、目录、剪切和断线续传尚未实现。
+当前开发版包含串口读写、握手、文本同步、分块文件传输、帧确认与有限重试，以及 Windows/X11 剪贴板适配。新增用户配置文件、系统托盘（含应用图标与版本号）和登录自启动。托盘菜单实时显示连接状态与心跳详情：串口打开且对端握手成功、心跳 10 秒内有效时为“已连接”；对端未出现为“等待对端”；超过 10 秒未应答心跳为“对端无响应”；串口断开为“串口已断开”。心跳为持续机制：两端每 2 秒互发 Hello，与是否已握手无关。Windows 托盘图标与文件版本信息由嵌入资源提供；Linux 托盘菜单文字通过 Xft/fontconfig 渲染（支持中文），初始化在子进程中探测，X 服务异常时回落 core font，主进程不会因此崩溃。Linux 可在 X11 会话中构建运行。Wayland、目录、剪切和断线续传尚未实现。
 
 ## 构建 Linux 版本
 
@@ -72,7 +72,7 @@ tray = true
 .\\ctrv.exe --port COM3 --install-autostart
 ```
 
-如果配置文件已填写端口，也可只运行 `ctrv --install-autostart`。移除启动项运行 `ctrv --remove-autostart`。Linux 使用 XDG 桌面自启动项；Windows 写入当前用户的 Run 注册表项。托盘菜单也可暂停/恢复剪贴板同步、切换登录自启动或退出程序。`--port`、`--baud`、`--flow`、`--cache` 可临时覆盖配置；添加 `--write-config` 可保存这些值。`--flow hardware` 启用 RTS/CTS。Linux 账户需有对应串口设备的读写权限。程序应运行在当前桌面用户会话。
+如果配置文件已填写端口，也可只运行 `ctrv --install-autostart`。移除启动项运行 `ctrv --remove-autostart`。Linux 使用 XDG 桌面自启动项；Windows 写入当前用户的 Run 注册表项。托盘菜单显示连接状态与心跳详情（灰字），并可暂停/恢复剪贴板同步、切换登录自启动、查看版本号或退出程序；Windows 左键点击托盘图标等同“暂停/恢复”。`--port`、`--baud`、`--flow`、`--cache` 可临时覆盖配置；添加 `--write-config` 可保存这些值。`--flow hardware` 启用 RTS/CTS。Linux 账户需有对应串口设备的读写权限。程序应运行在当前桌面用户会话。
 
 排查问题时可以开启调试日志：
 

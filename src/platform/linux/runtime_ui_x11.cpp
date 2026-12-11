@@ -5,22 +5,218 @@
 #include <X11/Xutil.h>
 
 #include <array>
+#include <cerrno>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <signal.h>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
+
+#ifndef CTRV_VERSION
+#define CTRV_VERSION "0.0.0"
+#endif
 
 namespace ctrv {
 namespace {
 
 constexpr int kIconSize = 22;
-constexpr int kMenuWidth = 250;
-constexpr int kMenuRow = 24;
-constexpr int kMenuRows = 4;
+constexpr int kMenuWidth = 280;
+constexpr int kMenuRow = 26;
+constexpr int kSeparator = 9;
+constexpr int kPaddingX = 12;
 constexpr unsigned long kBlue = 0x2878C8;
 constexpr unsigned long kWhite = 0xFFFFFF;
-constexpr unsigned long kDark = 0x20242A;
+constexpr unsigned long kDark = 0x2B2F36;
+
+// CJK 优先字体列表 (fontconfig 名字法: 逗号分隔候选族, 冒号后是字号;
+// Xft 单字体无回退, 所以把 CJK 族排前面, 选中哪个就全部用它渲染)。
+constexpr const char* kXftFontName = "Noto Sans CJK SC, Noto Sans CJK, "
+                                     "WenQuanYi Micro Hei, WenQuanYi Zen Hei, "
+                                     "Source Han Sans SC, Sans:11";
+
+// ---------------------------------------------------------------------------
+// Xft 动态加载: 系统上 libXft 运行时库普遍存在, 但开发头文件未必安装。
+// 直接用 dlopen/dlsym 按 ABI 解析符号, 让菜单文字走 fontconfig (支持中文)。
+// ---------------------------------------------------------------------------
+struct XftSymbols {
+    void* handle = nullptr;
+    void* render_handle = nullptr;  // libXrender: 必须在 Xft 之前显式初始化 RENDER 屏幕信息
+    void* (*font_open_name)(void*, const char*) = nullptr;
+    void (*font_close)(void*, void*) = nullptr;
+    void* (*draw_create)(void*, unsigned long, void*, unsigned long) = nullptr;
+    void (*draw_destroy)(void*) = nullptr;
+    int (*color_alloc_name)(void*, void*, unsigned long, const char*, void*) = nullptr;
+    void (*color_free)(void*, void*, unsigned long, void*) = nullptr;
+    void (*draw_string)(void*, const void*, int, int, const unsigned int*, int) = nullptr;
+    int (*render_query_ext)(void*, int*, int*, int*) = nullptr;  // XRenderQueryExtension
+    bool ready = false;
+
+    void load() {
+        handle = dlopen("libXft.so.2", RTLD_NOW | RTLD_GLOBAL);
+        if (!handle) return;
+        auto resolve = [](void* h, const char* name) { return dlsym(h, name); };
+        font_open_name = reinterpret_cast<decltype(font_open_name)>(resolve(handle, "XftFontOpenName"));
+        font_close = reinterpret_cast<decltype(font_close)>(resolve(handle, "XftFontClose"));
+        draw_create = reinterpret_cast<decltype(draw_create)>(resolve(handle, "XftDrawCreate"));
+        draw_destroy = reinterpret_cast<decltype(draw_destroy)>(resolve(handle, "XftDrawDestroy"));
+        color_alloc_name = reinterpret_cast<decltype(color_alloc_name)>(resolve(handle, "XftColorAllocName"));
+        color_free = reinterpret_cast<decltype(color_free)>(resolve(handle, "XftColorFree"));
+        draw_string = reinterpret_cast<decltype(draw_string)>(resolve(handle, "XftDrawString32"));
+        render_handle = dlopen("libXrender.so.1", RTLD_NOW | RTLD_GLOBAL);
+        if (render_handle)
+            render_query_ext = reinterpret_cast<decltype(render_query_ext)>(
+                dlsym(render_handle, "XRenderQueryExtension"));
+        ready = font_open_name && font_close && draw_create && draw_destroy &&
+                color_alloc_name && color_free && draw_string;
+    }
+    void unload() {
+        if (handle) dlclose(handle);
+        handle = nullptr;
+        if (render_handle) dlclose(render_handle);
+        render_handle = nullptr;
+        ready = false;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Xft 可用性探测: 个别 X 服务 (无 RENDER / 扩展状态异常) 上, Xft 初始化路径
+// 会触发段错误 (XRenderQuerySubpixelOrder 解引用未初始化的屏幕列表, 甚至传入
+// NULL display)。主进程绝不能因此死掉: 在 fork 出的子进程里跑完整 Xft 初始化
+// + 试绘 —— 子进程崩了/失败, 主进程回落 core font (ASCII 可显示); 探测通过
+// 才在主进程正式初始化。子进程用独立 X 连接, alarm() 兜底防挂起。
+// ---------------------------------------------------------------------------
+bool probe_xft_available(const XftSymbols& xft) {
+    pid_t pid = fork();
+    if (pid < 0) return true;  // 无法 fork: 按正常环境处理, 直接试
+    if (pid == 0) {
+        alarm(10);
+        int rc = 1;
+        Display* probe = XOpenDisplay(nullptr);
+        if (probe && xft.render_query_ext) {
+            int major = 0, evbase = 0, errbase = 0;
+            if (xft.render_query_ext(probe, &major, &evbase, &errbase)) {
+                const int screen = DefaultScreen(probe);
+                void* font = xft.font_open_name(probe, kXftFontName);
+                if (font) {
+                    void* visual = DefaultVisual(probe, screen);
+                    unsigned long colormap = DefaultColormap(probe, screen);
+                    unsigned char white_buf[64] = {};
+                    unsigned char gray_buf[64] = {};
+                    if (xft.color_alloc_name(probe, visual, colormap, "#FFFFFF",
+                                             static_cast<void*>(white_buf)) == 1 &&
+                        xft.color_alloc_name(probe, visual, colormap, "#A8B0BA",
+                                             static_cast<void*>(gray_buf)) == 1) {
+                        // 真正走一遍绘制路径 (含 CJK 码点), 而不只是资源分配
+                        Window win = XCreateSimpleWindow(probe, DefaultRootWindow(probe),
+                                                         -200, -200, 16, 16, 0, 0, 0);
+                        void* draw = xft.draw_create(probe, win, visual, colormap);
+                        const unsigned int test_32[] = {0x43, 0x8FDE};  // "C连"
+                        if (draw) {
+                            xft.draw_string(draw, static_cast<const void*>(white_buf), 1, 1,
+                                            test_32, 2);
+                            XFlush(probe);
+                            xft.draw_destroy(draw);
+                        }
+                        XDestroyWindow(probe, win);
+                        xft.color_free(probe, visual, colormap, static_cast<void*>(gray_buf));
+                        xft.color_free(probe, visual, colormap, static_cast<void*>(white_buf));
+                        xft.font_close(probe, font);
+                        rc = 0;
+                    }
+                }
+            }
+        }
+        if (probe) XCloseDisplay(probe);
+        _exit(rc);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return true;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+struct XftText {
+    XftSymbols xft;
+    void* font = nullptr;
+    void* color_white = nullptr;  // 64 字节, 容纳 XftColor
+    void* color_gray = nullptr;
+    std::array<unsigned char, 64> white_storage{};
+    std::array<unsigned char, 64> gray_storage{};
+
+    bool init(Display* display, int screen) {
+        xft.load();
+        if (!xft.ready) return false;
+        if (!probe_xft_available(xft)) return false;
+        // 主进程连接上显式初始化 RENDER 扩展。
+        if (xft.render_query_ext) {
+            int major = 0, evbase = 0, errbase = 0;
+            if (!xft.render_query_ext(display, &major, &evbase, &errbase)) return false;
+        }
+        font = xft.font_open_name(display, kXftFontName);
+        if (!font) return false;
+        void* visual = DefaultVisual(display, screen);
+        unsigned long colormap = DefaultColormap(display, screen);
+        if (xft.color_alloc_name(display, visual, colormap, "#FFFFFF",
+                                 static_cast<void*>(white_storage.data())) != 1) {
+            xft.font_close(display, font);
+            font = nullptr;
+            return false;
+        }
+        color_white = white_storage.data();
+        if (xft.color_alloc_name(display, visual, colormap, "#A8B0BA",
+                                 static_cast<void*>(gray_storage.data())) != 1) {
+            xft.color_free(display, visual, colormap, color_white);
+            xft.font_close(display, font);
+            font = nullptr;
+            color_white = nullptr;
+            return false;
+        }
+        color_gray = gray_storage.data();
+        return true;
+    }
+    bool ready() const { return xft.ready && font != nullptr; }
+    void draw_string(void* xft_draw, const std::string& text, int x, int y, bool gray) const {
+        std::vector<unsigned int> utf32;
+        utf32.reserve(text.size() + 1);
+        for (std::size_t i = 0; i < text.size();) {
+            const unsigned char c = static_cast<unsigned char>(text[i]);
+            unsigned int cp = 0;
+            int extra = 0;
+            if (c < 0x80) { cp = c; }
+            else if ((c >> 5) == 0x6) { cp = c & 0x1F; extra = 1; }
+            else if ((c >> 4) == 0xE) { cp = c & 0x0F; extra = 2; }
+            else if ((c >> 3) == 0x1E) { cp = c & 0x07; extra = 3; }
+            else { utf32.push_back(0xFFFD); ++i; continue; }
+            bool bad = false;
+            for (int k = 1; k <= extra; ++k) {
+                if (i + k >= text.size() ||
+                    (static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) { bad = true; break; }
+                cp = (cp << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3F);
+            }
+            if (bad) { utf32.push_back(0xFFFD); ++i; }
+            else { utf32.push_back(cp); i += static_cast<std::size_t>(extra) + 1; }
+        }
+        if (utf32.empty()) return;
+        xft.draw_string(xft_draw, gray ? color_gray : color_white, x, y,
+                        utf32.data(), static_cast<int>(utf32.size()));
+    }
+    void cleanup(Display* display, int screen) {
+        if (!ready()) return;
+        void* visual = DefaultVisual(display, screen);
+        unsigned long colormap = DefaultColormap(display, screen);
+        if (color_white) xft.color_free(display, visual, colormap, color_white);
+        if (color_gray) xft.color_free(display, visual, colormap, color_gray);
+        xft.font_close(display, font);
+        font = nullptr;
+        color_white = nullptr;
+        color_gray = nullptr;
+        xft.unload();
+    }
+};
 
 std::string desktop_escape(const std::string& value) {
     std::string result = "\"";
@@ -40,16 +236,9 @@ std::string startup_file() {
     return std::string(home ? home : ".") + "/.config/autostart/ctrv.desktop";
 }
 
-void draw_icon(Display* display, Window window, GC gc, bool paused) {
-    XSetForeground(display, gc, paused ? 0x888888 : kBlue);
-    XFillArc(display, window, gc, 1, 1, kIconSize - 2, kIconSize - 2, 0, 360 * 64);
-    XSetForeground(display, gc, kWhite);
-    XDrawString(display, window, gc, 4, 15, "C", 1);
-    XDrawString(display, window, gc, 12, 15, "V", 1);
-}
-
 } // namespace
 
+// 菜单行: 0=状态, 1=详情, 2=暂停, 3=自启动, 4=退出, 5=版本
 struct TrayIcon::Impl {
     Display* display = nullptr;
     Window window = 0;
@@ -65,10 +254,39 @@ struct TrayIcon::Impl {
     int menu_y = 0;
     bool menu_open = false;
     std::string status;
+    std::string detail;
+    bool paused = false;
+    bool autostart = false;
+    XftText xft;
+    void* xft_draw_icon = nullptr;
+    void* xft_draw_menu = nullptr;
+
+    int menu_height() const {
+        return kMenuRow * 6 + kSeparator * 2;
+    }
+    // 可点击行 (2 暂停, 3 自启动, 4 退出) 的起始 y; 分隔线占位
+    int row_y(int row) const {
+        int offset = 0;
+        if (row >= 2) offset += kSeparator;
+        if (row >= 4) offset += kSeparator;
+        return row * kMenuRow + offset;
+    }
+    bool in_separator(int y) const {
+        return (y >= kMenuRow * 2 && y < kMenuRow * 2 + kSeparator) ||
+               (y >= kMenuRow * 4 + kSeparator && y < kMenuRow * 4 + 2 * kSeparator);
+    }
+    int separator_y(int which) const {
+        // 分隔线区域: 行 1/2 之间、行 3/4 之间
+        return which == 0 ? kMenuRow * 2 : kMenuRow * 4 + kSeparator;
+    }
 };
 
 TrayIcon::TrayIcon() : impl_(new Impl) {}
 TrayIcon::~TrayIcon() { destroy(); delete impl_; }
+
+std::uint64_t TrayIcon::icon_window() const {
+    return impl_->window;
+}
 
 bool TrayIcon::create(const std::string& status, std::string& error) {
     if (impl_->display) return true;
@@ -88,13 +306,20 @@ bool TrayIcon::create(const std::string& status, std::string& error) {
     impl_->font_set = XCreateFontSet(impl_->display, "-*-*-medium-r-normal--14-*-*-*-*-*-*-*",
         &missing, &missing_count, &default_string);
     if (missing) XFreeStringList(missing);
+    if (impl_->xft.init(impl_->display, impl_->screen)) {
+        impl_->xft_draw_icon = impl_->xft.xft.draw_create(
+            impl_->display, impl_->window,
+            DefaultVisual(impl_->display, impl_->screen),
+            DefaultColormap(impl_->display, impl_->screen));
+    }
     impl_->tray_selection = XInternAtom(impl_->display,
         ("_NET_SYSTEM_TRAY_S" + std::to_string(impl_->screen)).c_str(), False);
     impl_->tray_opcode = XInternAtom(impl_->display, "_NET_SYSTEM_TRAY_OPCODE", False);
     impl_->xembed_info = XInternAtom(impl_->display, "_XEMBED_INFO", False);
     impl_->tray_owner = XGetSelectionOwner(impl_->display, impl_->tray_selection);
     if (impl_->tray_owner != None) {
-        unsigned long info[] = {0, 1};
+        // _XEMBED_INFO = {version, flags}; version 必须是 1
+        unsigned long info[] = {1, 0};
         XChangeProperty(impl_->display, impl_->window, impl_->xembed_info, impl_->xembed_info,
                         32, PropModeReplace, reinterpret_cast<unsigned char*>(info), 2);
         XEvent dock{};
@@ -108,22 +333,84 @@ bool TrayIcon::create(const std::string& status, std::string& error) {
         XSendEvent(impl_->display, impl_->tray_owner, False, NoEventMask, &dock);
     } else {
         // A tray manager may start after the application. The icon remains available as a small window.
-            XMapRaised(impl_->display, impl_->window);
+        XMapRaised(impl_->display, impl_->window);
     }
     impl_->status = status;
     XFlush(impl_->display);
     return true;
 }
 
-UiAction TrayIcon::poll(const std::string& status, bool paused, bool autostart) {
+void draw_icon(Display* display, Window window, GC gc, bool paused,
+               const XftText* xft, void* xft_draw) {
+    XSetForeground(display, gc, paused ? 0x888888 : kBlue);
+    XFillArc(display, window, gc, 1, 1, kIconSize - 2, kIconSize - 2, 0, 360 * 64);
+    if (xft && xft->ready() && xft_draw) {
+        xft->draw_string(xft_draw, "CV", 3, 4, false);
+    } else {
+        XSetForeground(display, gc, kWhite);
+        XDrawString(display, window, gc, 4, 15, "CV", 2);
+    }
+}
+
+namespace {
+
+void draw_menu(TrayIcon::Impl* self) {
+    Display* display = self->display;
+    Window menu = self->menu;
+    const int height = self->menu_height();
+    XSetForeground(display, self->gc, kDark);
+    XFillRectangle(display, menu, self->gc, 0, 0, kMenuWidth, height);
+
+    std::array<std::string, 6> rows = {
+        "连接状态: " + self->status,
+        self->detail,
+        self->paused ? "恢复剪贴板同步" : "暂停剪贴板同步",
+        (self->autostart ? std::string("✓ ") : std::string("  ")) + "登录时启动",
+        "退出 CTRV",
+        std::string("CTRV v") + CTRV_VERSION,
+    };
+    // 分隔线
+    XSetForeground(display, self->gc, 0x4A5058);
+    XFillRectangle(display, menu, self->gc, 0, self->separator_y(0) + 4, kMenuWidth, 1);
+    XFillRectangle(display, menu, self->gc, 0, self->separator_y(1) + 4, kMenuWidth, 1);
+
+    if (self->xft.ready() && self->xft_draw_menu) {
+        for (int i = 0; i < 6; ++i) {
+            const bool gray = (i <= 1) || (i == 5);
+            self->xft.draw_string(self->xft_draw_menu, rows[static_cast<std::size_t>(i)],
+                                  kPaddingX, self->row_y(i) + 7, gray);
+        }
+    } else if (self->font_set) {
+        for (int i = 0; i < 6; ++i) {
+            const auto& row = rows[static_cast<std::size_t>(i)];
+            Xutf8DrawString(display, menu, self->font_set, self->gc, kPaddingX,
+                            self->row_y(i) + 15, row.c_str(), static_cast<int>(row.size()));
+        }
+    } else {
+        for (int i = 0; i < 6; ++i) {
+            const auto& row = rows[static_cast<std::size_t>(i)];
+            XDrawString(display, menu, self->gc, kPaddingX,
+                        self->row_y(i) + 15, row.c_str(), static_cast<int>(row.size()));
+        }
+    }
+}
+
+} // namespace
+
+UiAction TrayIcon::poll(const std::string& status, const std::string& detail,
+                        bool paused, bool autostart) {
     if (!impl_->display) return UiAction::NoAction;
     impl_->status = status;
+    impl_->detail = detail;
+    impl_->paused = paused;
+    impl_->autostart = autostart;
     UiAction action = UiAction::NoAction;
     while (XPending(impl_->display)) {
         XEvent event{};
         XNextEvent(impl_->display, &event);
         if (event.type == Expose && event.xexpose.window == impl_->window) {
-            draw_icon(impl_->display, impl_->window, impl_->gc, paused);
+            draw_icon(impl_->display, impl_->window, impl_->gc, paused,
+                      &impl_->xft, impl_->xft_draw_icon);
         } else if (event.type == ButtonPress && event.xbutton.window == impl_->window) {
             if (event.xbutton.button == Button1) {
                 action = UiAction::TogglePause;
@@ -133,57 +420,57 @@ UiAction TrayIcon::poll(const std::string& status, bool paused, bool autostart) 
                     attributes.override_redirect = True;
                     impl_->menu = XCreateWindow(impl_->display,
                         RootWindow(impl_->display, impl_->screen), event.xbutton.x_root,
-                        event.xbutton.y_root, kMenuWidth, kMenuRow * kMenuRows, 0,
+                        event.xbutton.y_root, kMenuWidth, impl_->menu_height(), 0,
                         CopyFromParent, InputOutput, CopyFromParent, CWOverrideRedirect,
                         &attributes);
                     XSelectInput(impl_->display, impl_->menu,
                                  ExposureMask | ButtonPressMask | LeaveWindowMask);
+                    if (impl_->xft.ready()) {
+                        impl_->xft_draw_menu = impl_->xft.xft.draw_create(
+                            impl_->display, impl_->menu,
+                            DefaultVisual(impl_->display, impl_->screen),
+                            DefaultColormap(impl_->display, impl_->screen));
+                    }
                 }
                 impl_->menu_x = event.xbutton.x_root;
                 impl_->menu_y = event.xbutton.y_root;
-                const int popup_y = impl_->menu_y > kMenuRow * kMenuRows
-                    ? impl_->menu_y - kMenuRow * kMenuRows : impl_->menu_y;
+                const int popup_y = impl_->menu_y > impl_->menu_height()
+                    ? impl_->menu_y - impl_->menu_height() : impl_->menu_y;
                 XMoveResizeWindow(impl_->display, impl_->menu, impl_->menu_x,
-                                  popup_y,
-                                  kMenuWidth, kMenuRow * kMenuRows);
+                                  popup_y, kMenuWidth, impl_->menu_height());
                 XMapRaised(impl_->display, impl_->menu);
                 XGrabPointer(impl_->display, impl_->menu, True, ButtonPressMask,
                              GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
                 XSetInputFocus(impl_->display, impl_->menu, RevertToPointerRoot, CurrentTime);
                 impl_->menu_open = true;
+                // 立即绘制一次, 避免首帧黑屏
+                draw_menu(impl_);
             }
         } else if (event.type == Expose && impl_->menu_open && event.xexpose.window == impl_->menu) {
-            XSetForeground(impl_->display, impl_->gc, kDark);
-            XFillRectangle(impl_->display, impl_->menu, impl_->gc, 0, 0,
-                           kMenuWidth, kMenuRow * kMenuRows);
-            XSetForeground(impl_->display, impl_->gc, kWhite);
-            std::array<std::string, kMenuRows> rows = {
-                impl_->status,
-                paused ? "恢复剪贴板同步" : "暂停剪贴板同步",
-                autostart ? "关闭登录时启动" : "登录时启动",
-                "退出 CTRV",
-            };
-            for (int i = 0; i < kMenuRows; ++i) {
-                const auto& row = rows[static_cast<std::size_t>(i)];
-                if (impl_->font_set) Xutf8DrawString(impl_->display, impl_->menu, impl_->font_set,
-                    impl_->gc, 10, kMenuRow * (i + 1) - 7, row.c_str(), static_cast<int>(row.size()));
-                else XDrawString(impl_->display, impl_->menu, impl_->gc, 10,
-                    kMenuRow * (i + 1) - 7, row.c_str(), static_cast<int>(row.size()));
-            }
+            draw_menu(impl_);
         } else if (event.type == ButtonPress && impl_->menu_open && event.xbutton.window == impl_->menu) {
-            const int row = event.xbutton.y / kMenuRow;
-            if (event.xbutton.x >= 0 && event.xbutton.x < kMenuWidth && row == 1)
-                action = UiAction::TogglePause;
-            else if (event.xbutton.x >= 0 && event.xbutton.x < kMenuWidth && row == 2)
-                action = UiAction::ToggleAutostart;
-            else if (event.xbutton.x >= 0 && event.xbutton.x < kMenuWidth && row == 3)
-                action = UiAction::Quit;
+            // 把点击 y 映射到菜单坐标 (菜单可能被上移)
+            const int menu_origin_y = impl_->menu_y > impl_->menu_height()
+                ? impl_->menu_y - impl_->menu_height() : impl_->menu_y;
+            const int y = event.xbutton.y_root - menu_origin_y;
+            int row = -1;
+            if (y >= 0 && y < impl_->menu_height() && event.xbutton.x >= 0 &&
+                event.xbutton.x < kMenuWidth && !impl_->in_separator(y)) {
+                for (int r = 0; r < 6; ++r) {
+                    const int top = impl_->row_y(r);
+                    if (y >= top && y < top + kMenuRow) { row = r; break; }
+                }
+                if (row == 2) action = UiAction::TogglePause;
+                else if (row == 3) action = UiAction::ToggleAutostart;
+                else if (row == 4) action = UiAction::Quit;
+            }
             XUngrabPointer(impl_->display, CurrentTime);
             XUnmapWindow(impl_->display, impl_->menu);
             impl_->menu_open = false;
         }
     }
-    draw_icon(impl_->display, impl_->window, impl_->gc, paused);
+    draw_icon(impl_->display, impl_->window, impl_->gc, paused,
+              &impl_->xft, impl_->xft_draw_icon);
     XFlush(impl_->display);
     return action;
 }
@@ -191,6 +478,15 @@ UiAction TrayIcon::poll(const std::string& status, bool paused, bool autostart) 
 void TrayIcon::destroy() noexcept {
     if (!impl_ || !impl_->display) return;
     if (impl_->menu) XDestroyWindow(impl_->display, impl_->menu);
+    if (impl_->xft_draw_icon) {
+        impl_->xft.xft.draw_destroy(impl_->xft_draw_icon);
+        impl_->xft_draw_icon = nullptr;
+    }
+    if (impl_->xft_draw_menu) {
+        impl_->xft.xft.draw_destroy(impl_->xft_draw_menu);
+        impl_->xft_draw_menu = nullptr;
+    }
+    impl_->xft.cleanup(impl_->display, impl_->screen);
     if (impl_->font_set) XFreeFontSet(impl_->display, impl_->font_set);
     if (impl_->gc) XFreeGC(impl_->display, impl_->gc);
     if (impl_->window) XDestroyWindow(impl_->display, impl_->window);

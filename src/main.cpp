@@ -351,6 +351,7 @@ int main(int argc, char** argv) {
     auto ack_sent_at = std::chrono::steady_clock::time_point{};
     unsigned int ack_retries = 0;
     auto last_hello = std::chrono::steady_clock::time_point{};
+    auto last_peer_frame_at = std::chrono::steady_clock::time_point{};
 
     std::cout << "ctrv listening on " << settings.device << " at "
               << settings.baud_rate << " baud; Ctrl+C to stop\n";
@@ -387,6 +388,7 @@ int main(int argc, char** argv) {
                 if (frame.type != ctrv::MessageType::Hello &&
                     frame.type != ctrv::MessageType::HelloAck &&
                     (!have_peer_id || frame.device_id != peer_device_id)) continue;
+                last_peer_frame_at = std::chrono::steady_clock::now();
                 if (frame.type == ctrv::MessageType::Hello ||
                     frame.type == ctrv::MessageType::HelloAck) {
                     if (!have_peer_id || peer_device_id != frame.device_id) {
@@ -400,7 +402,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (frame.type == ctrv::MessageType::Hello) {
-                    if (debug_enabled) debug_log.write("INFO", "peer hello received");
+                    if (debug_enabled && !peer_ready) debug_log.write("INFO", "peer hello received");
                     peer_ready = true;
                     if (!send_frame(serial, make_frame(identity, ctrv::MessageType::HelloAck), error)) {
                         report_error(error);
@@ -408,7 +410,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                 } else if (frame.type == ctrv::MessageType::HelloAck) {
-                    if (debug_enabled) debug_log.write("INFO", "peer handshake acknowledged");
+                    if (debug_enabled && !peer_ready) debug_log.write("INFO", "peer handshake acknowledged");
                     peer_ready = true;
                 } else if (frame.type == ctrv::MessageType::Text) {
                     if (paused) continue;
@@ -502,13 +504,15 @@ int main(int argc, char** argv) {
         }
 
         const auto now = std::chrono::steady_clock::now();
-        if (!peer_ready && (last_hello.time_since_epoch().count() == 0 ||
-                            now - last_hello >= std::chrono::seconds(2))) {
+        // 心跳: 每 2 秒发送 Hello, 对端会回 HelloAck; 无论是否已握手都持续发送,
+        // 用于判断对端是否在线 (超过 10 秒无响应视为离线)。
+        if (last_hello.time_since_epoch().count() == 0 ||
+            now - last_hello >= std::chrono::seconds(2)) {
             if (!send_frame(serial, make_frame(identity, ctrv::MessageType::Hello), error)) {
                 report_error(error);
                 break;
             }
-            if (debug_enabled) debug_log.write("DEBUG", "peer discovery hello sent");
+            if (debug_enabled && !peer_ready) debug_log.write("DEBUG", "peer discovery hello sent");
             last_hello = now;
         }
 
@@ -580,9 +584,30 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::string status = peer_ready ? "已连接" : "等待对端";
-        if (!serial.is_open()) status = "串口已断开";
-        const auto action = tray.poll(status, paused, config.autostart);
+        std::string status;
+        std::string detail;
+        if (!serial.is_open()) {
+            status = "串口已断开";
+            detail = "串口: " + settings.device;
+        } else {
+            const bool peer_online = peer_ready &&
+                last_peer_frame_at.time_since_epoch().count() != 0 &&
+                now - last_peer_frame_at <= std::chrono::seconds(10);
+            if (peer_ready && peer_online) {
+                status = "已连接";
+                const auto since = std::chrono::duration_cast<std::chrono::seconds>(
+                    now - last_peer_frame_at).count();
+                detail = "串口: " + settings.device + " · 对端: " +
+                    (since <= 1 ? "刚刚响应" : std::to_string(since) + " 秒前响应");
+            } else if (peer_ready) {
+                status = "对端无响应";
+                detail = "串口: " + settings.device + " · 对端: 超过 10 秒未应答心跳";
+            } else {
+                status = "等待对端";
+                detail = "串口: " + settings.device + " · 对端: 未发现";
+            }
+        }
+        const auto action = tray.poll(status, detail, paused, config.autostart);
         if (action == ctrv::UiAction::TogglePause) {
             paused = !paused;
             if (paused) {

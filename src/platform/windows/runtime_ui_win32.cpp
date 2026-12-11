@@ -8,6 +8,10 @@
 #include <filesystem>
 #include <string>
 
+#ifndef CTRV_VERSION
+#define CTRV_VERSION "0.0.0"
+#endif
+
 namespace ctrv {
 namespace {
 
@@ -20,6 +24,7 @@ constexpr UINT_PTR kAutostartCommand = 41002;
 constexpr UINT_PTR kQuitCommand = 41003;
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"CTRV";
+constexpr wchar_t kVersion[] = L"CTRV v" CTRV_VERSION;
 
 std::wstring utf8_to_wide(const std::string& value) {
     if (value.empty()) return {};
@@ -56,6 +61,7 @@ struct TrayIcon::Impl {
     bool autostart = false;
     UiAction pending = UiAction::NoAction;
     std::wstring status;
+    std::wstring detail;
     std::wstring class_name = L"CTRVTrayWindow";
 };
 
@@ -77,8 +83,11 @@ LRESULT CALLBACK tray_window_proc(HWND window, UINT message, WPARAM wparam, LPAR
         if (callback == WM_RBUTTONUP || callback == WM_CONTEXTMENU) {
             SetForegroundWindow(window);
             HMENU menu = CreatePopupMenu();
-            const std::wstring state = L"连接状态：" + self->status;
+            const std::wstring state = L"连接状态: " + self->status;
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, state.c_str());
+            if (!self->detail.empty()) {
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, self->detail.c_str());
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, kPauseCommand,
                         self->paused ? L"恢复剪贴板同步" : L"暂停剪贴板同步");
@@ -86,6 +95,8 @@ LRESULT CALLBACK tray_window_proc(HWND window, UINT message, WPARAM wparam, LPAR
                         kAutostartCommand, L"登录时启动");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, kQuitCommand, L"退出 CTRV");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, kVersion);
             POINT point{};
             GetCursorPos(&point);
             const UINT selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY |
@@ -112,6 +123,10 @@ LRESULT CALLBACK tray_window_proc(HWND window, UINT message, WPARAM wparam, LPAR
 TrayIcon::TrayIcon() : impl_(new Impl) {}
 TrayIcon::~TrayIcon() { destroy(); delete impl_; }
 
+std::uint64_t TrayIcon::icon_window() const {
+    return reinterpret_cast<std::uint64_t>(impl_->window);
+}
+
 bool TrayIcon::create(const std::string& status, std::string& error) {
     if (impl_->window) return true;
     WNDCLASSEXW wc{};
@@ -132,9 +147,11 @@ bool TrayIcon::create(const std::string& status, std::string& error) {
     impl_->icon.uID = 1;
     impl_->icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     impl_->icon.uCallbackMessage = kTrayCallback;
-    impl_->icon.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
-    const std::wstring tip = L"CTRV: " + impl_->status;
-    wcsncpy_s(impl_->icon.szTip, tip.c_str(), _TRUNCATE);
+    HMODULE module = GetModuleHandleW(nullptr);
+    HICON embedded = LoadIconW(module, MAKEINTRESOURCEW(1));
+    impl_->icon.hIcon = embedded ? embedded : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    const std::wstring tip = std::wstring(kVersion) + L": " + impl_->status;
+    wcsncpy_s(impl_->icon.szTip, _countof(impl_->icon.szTip), tip.c_str(), _TRUNCATE);
     impl_->added = Shell_NotifyIconW(NIM_ADD, &impl_->icon) != FALSE;
     if (!impl_->added) {
         error = "Windows could not add the notification area icon";
@@ -147,14 +164,17 @@ bool TrayIcon::create(const std::string& status, std::string& error) {
     return true;
 }
 
-UiAction TrayIcon::poll(const std::string& status, bool paused, bool autostart) {
+UiAction TrayIcon::poll(const std::string& status, const std::string& detail,
+                        bool paused, bool autostart) {
     if (!impl_->window) return UiAction::NoAction;
     impl_->status = utf8_to_wide(status);
+    impl_->detail = utf8_to_wide(detail);
     impl_->paused = paused;
     impl_->autostart = autostart;
     impl_->icon.szTip[0] = L'\0';
-    const std::wstring tip = L"CTRV: " + impl_->status + (paused ? L" (暂停)" : L"");
-    wcsncpy_s(impl_->icon.szTip, tip.c_str(), _TRUNCATE);
+    const std::wstring tip = std::wstring(kVersion) + L": " + impl_->status +
+        (paused ? L" (暂停)" : L"");
+    wcsncpy_s(impl_->icon.szTip, _countof(impl_->icon.szTip), tip.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &impl_->icon);
     MSG message{};
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {

@@ -1,0 +1,26 @@
+#include <winver.h>
+
+1 ICON "@CTRV_ICO_PATH@"
+
+1 VERSIONINFO
+FILEVERSION     @CTRV_FILEVERSION@
+PRODUCTVERSION  @CTRV_FILEVERSION@
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName",      "CTRV"
+            VALUE "FileDescription",  "CTRV - serial clipboard bridge"
+            VALUE "FileVersion",      "@CTRV_VERSION@.0"
+            VALUE "InternalName",     "ctrv"
+            VALUE "OriginalFilename", "ctrv.exe"
+            VALUE "ProductName",      "CTRV"
+            VALUE "ProductVersion",   "@CTRV_VERSION@.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

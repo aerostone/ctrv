@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.18)
-project(ctrv LANGUAGES CXX)
+project(ctrv VERSION 0.1.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_compile_definitions(CTRV_VERSION="${PROJECT_VERSION}")
 
 set(CTRV_SOURCES
     src/main.cpp
@@ -16,6 +18,12 @@ set(CTRV_SOURCES
 
 if(WIN32)
     list(APPEND CTRV_SOURCES src/platform/windows/clipboard_win32.cpp src/platform/windows/runtime_ui_win32.cpp)
+    string(REPLACE "." "," CTRV_FILEVERSION "${PROJECT_VERSION}")
+    if(CTRV_FILEVERSION MATCHES "^[0-9]+,[0-9]+,[0-9]+$")
+        set(CTRV_FILEVERSION "${CTRV_FILEVERSION},0")
+    endif()
+    file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/resources/ctrv.ico" CTRV_ICO_PATH)
+    configure_file(resources/ctrv.rc.in ${CMAKE_CURRENT_BINARY_DIR}/ctrv.rc @ONLY)
 else()
     find_package(X11 REQUIRED)
     find_library(XFIXES_LIBRARY Xfixes REQUIRED)
@@ -26,13 +34,17 @@ add_executable(ctrv ${CTRV_SOURCES})
 target_include_directories(ctrv PRIVATE include)
 
 if(WIN32)
+    target_sources(ctrv PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/ctrv.rc)
+endif()
+
+if(WIN32)
     if(MSVC)
         target_compile_options(ctrv PRIVATE /utf-8)
     endif()
     target_link_libraries(ctrv PRIVATE user32 shell32 advapi32 setupapi)
 else()
     target_include_directories(ctrv PRIVATE ${X11_INCLUDE_DIR})
-    target_link_libraries(ctrv PRIVATE ${X11_LIBRARIES} ${XFIXES_LIBRARY})
+    target_link_libraries(ctrv PRIVATE ${X11_LIBRARIES} ${XFIXES_LIBRARY} dl)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
         target_link_libraries(ctrv PRIVATE stdc++fs)
     endif()
@@ -65,7 +77,7 @@ if(BUILD_TESTING)
 
         add_executable(autostart_test src/platform/linux/runtime_ui_x11.cpp tests/autostart_test.cpp)
         target_include_directories(autostart_test PRIVATE include ${X11_INCLUDE_DIR})
-        target_link_libraries(autostart_test PRIVATE ${X11_LIBRARIES})
+        target_link_libraries(autostart_test PRIVATE ${X11_LIBRARIES} dl)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
             target_link_libraries(autostart_test PRIVATE stdc++fs)
         endif()

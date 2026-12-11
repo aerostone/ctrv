@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace ctrv {
@@ -15,7 +16,10 @@ public:
     TrayIcon& operator=(const TrayIcon&) = delete;
 
     bool create(const std::string& status, std::string& error);
-    UiAction poll(const std::string& status, bool paused, bool autostart);
+    // 平台窗口句柄 (X11 Window / Win32 HWND), 0 表示未创建; 测试与集成使用
+    std::uint64_t icon_window() const;
+    UiAction poll(const std::string& status, const std::string& detail,
+                  bool paused, bool autostart);
     void destroy() noexcept;
 
 private:

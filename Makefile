@@ -1,6 +1,6 @@
 CXX ?= c++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Wpedantic
-CPPFLAGS += -Iinclude
+CPPFLAGS += -Iinclude -DCTRV_VERSION=\"0.1.3\"
 
 ifeq ($(OS),Windows_NT)
 PLATFORM_SOURCE := src/platform/windows/clipboard_win32.cpp
@@ -12,7 +12,7 @@ PLATFORM_SOURCE := src/platform/linux/clipboard_x11.cpp
 CPPFLAGS += $(shell pkg-config --cflags x11 xfixes)
 PLATFORM_LIBS := $(shell pkg-config --libs x11 xfixes) -lstdc++fs
 RUNTIME_SOURCE := src/platform/linux/runtime_ui_x11.cpp
-RUNTIME_LIBS := $(shell pkg-config --libs x11)
+RUNTIME_LIBS := $(shell pkg-config --libs x11) -ldl
 endif
 
 APP_SOURCES := src/main.cpp src/debug_log.cpp src/config.cpp src/protocol.cpp src/file_transfer.cpp src/serial_port.cpp $(PLATFORM_SOURCE) $(RUNTIME_SOURCE)
@@ -36,7 +36,7 @@ build/config_test: src/config.cpp src/serial_port.cpp tests/config_test.cpp incl
 ifneq ($(OS),Windows_NT)
 all: build/serial_port_test
 build/serial_port_test: src/serial_port.cpp tests/serial_port_test.cpp include/ctrv/serial_port.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/serial_port.cpp tests/serial_port_test.cpp -lutil -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/serial_port.cpp tests/serial_port_test.cpp -lutil -lstdc++fs -o $@
 all: build/autostart_test
 build/autostart_test: src/platform/linux/runtime_ui_x11.cpp tests/autostart_test.cpp include/ctrv/runtime_ui.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/platform/linux/runtime_ui_x11.cpp tests/autostart_test.cpp $(RUNTIME_LIBS) $(PLATFORM_LIBS) -lstdc++fs -o $@
