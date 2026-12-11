@@ -41,7 +41,8 @@ jobs:
           cp build-linux-release/ctrv dist/ctrv-linux-x64/
           cp README.md dist/ctrv-linux-x64/
           tar -C dist -czf dist/ctrv-linux-x64.tar.gz ctrv-linux-x64
-          sha256sum dist/ctrv-linux-x64.tar.gz > dist/ctrv-linux-x64.tar.gz.sha256
+          cd dist
+          sha256sum ctrv-linux-x64.tar.gz > ctrv-linux-x64.tar.gz.sha256
 
       - uses: actions/upload-artifact@v4
         with:
