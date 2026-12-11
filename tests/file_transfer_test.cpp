@@ -63,13 +63,19 @@ int main() {
         } else if (frame.type == ctrv::MessageType::FileChunk) {
             CHECK(receiver.append(frame, error));
         } else if (frame.type == ctrv::MessageType::TransferDone) {
+            std::cerr << "finish receiver" << std::endl;
             std::vector<std::string> received;
             bool update_clipboard = false;
             CHECK(receiver.finish(frame, received, update_clipboard, error));
+            std::cerr << "receiver finished" << std::endl;
             CHECK(update_clipboard && received.size() == sources.size());
+            std::cerr << "read first" << std::endl;
             CHECK(read_all(fs::u8path(received[0])) == content);
+            std::cerr << "read second" << std::endl;
             CHECK(read_all(fs::u8path(received[1])) == "second");
+            std::cerr << "read third" << std::endl;
             CHECK(read_all(fs::u8path(received[2])).empty());
+            std::cerr << "all files read" << std::endl;
             CHECK(received[0] != received[1]);
         }
     }
