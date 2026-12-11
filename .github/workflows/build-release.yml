@@ -62,8 +62,7 @@ jobs:
       - name: Build and test
         shell: cmd
         run: |
-          cmake --build build-win --config Debug --parallel
-          ctest --test-dir build-win -C Debug --output-on-failure
+          cmake --build build-win --config Debug --parallel && ctest --test-dir build-win -C Debug --output-on-failure
 
       - name: Build release application
         run: cmake --build build-win --config Release --target ctrv --parallel

@@ -132,7 +132,7 @@ bool TrayIcon::create(const std::string& status, std::string& error) {
     impl_->icon.uID = 1;
     impl_->icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     impl_->icon.uCallbackMessage = kTrayCallback;
-    impl_->icon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    impl_->icon.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
     const std::wstring tip = L"CTRV: " + impl_->status;
     wcsncpy_s(impl_->icon.szTip, tip.c_str(), _TRUNCATE);
     impl_->added = Shell_NotifyIconW(NIM_ADD, &impl_->icon) != FALSE;
