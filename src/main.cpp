@@ -1,0 +1,503 @@
+#include "ctrv/clipboard.hpp"
+#include "ctrv/config.hpp"
+#include "ctrv/file_transfer.hpp"
+#include "ctrv/protocol.hpp"
+#include "ctrv/runtime_ui.hpp"
+#include "ctrv/serial_port.hpp"
+
+#include <array>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+volatile std::sig_atomic_t running = 1;
+void handle_signal(int) { running = 0; }
+
+void print_usage() {
+    std::cout << "Usage: ctrv [--config <file>] [--port <COMx|/dev/tty*>] [--baud <rate>]\n"
+                 "       [--flow none|hardware] [--cache <path>] [--no-tray]\n"
+                 "       ctrv --install-autostart | --remove-autostart | --write-config\n"
+                 "       ctrv --help\n";
+}
+
+std::string executable_path() {
+#ifdef _WIN32
+    std::vector<wchar_t> path(32768);
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (length == 0 || length >= path.size()) return {};
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(length),
+                                          nullptr, 0, nullptr, nullptr);
+    std::string result(static_cast<std::size_t>(bytes), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(length), result.data(),
+                        bytes, nullptr, nullptr);
+    return result;
+#else
+    std::vector<char> path(4096);
+    const auto length = readlink("/proc/self/exe", path.data(), path.size() - 1);
+    if (length <= 0) return {};
+    return std::string(path.data(), static_cast<std::size_t>(length));
+#endif
+}
+
+std::string default_cache_dir() {
+#ifdef _WIN32
+    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    const wchar_t* variable = L"LOCALAPPDATA";
+    if (length == 0) {
+        variable = L"TEMP";
+        length = GetEnvironmentVariableW(variable, nullptr, 0);
+    }
+    if (length == 0) return ".\\CTRV\\received";
+    std::vector<wchar_t> base(length);
+    if (!GetEnvironmentVariableW(variable, base.data(), length)) return ".\\CTRV\\received";
+    return (std::filesystem::path(base.data()) / L"CTRV" / L"received").u8string();
+#else
+    const char* base = std::getenv("XDG_CACHE_HOME");
+    if (!base || !*base) {
+        base = std::getenv("HOME");
+        return std::string(base ? base : ".") + "/.cache/ctrv/received";
+    }
+    return std::string(base) + "/ctrv/received";
+#endif
+}
+
+bool parse_uint(const std::string& text, unsigned int& result) {
+    try {
+        std::size_t used = 0;
+        const auto value = std::stoul(text, &used);
+        if (used != text.size() || value > std::numeric_limits<unsigned int>::max()) return false;
+        result = static_cast<unsigned int>(value);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+ctrv::Frame make_frame(const ctrv::Frame& identity, ctrv::MessageType type,
+                       std::uint64_t event_id = 0) {
+    ctrv::Frame frame = identity;
+    frame.type = type;
+    frame.event_id = event_id;
+    frame.sequence = 0;
+    frame.payload.clear();
+    return frame;
+}
+
+bool send_frame(ctrv::SerialPort& serial, const ctrv::Frame& frame, std::string& error) {
+    const auto bytes = ctrv::encode_frame(frame);
+    if (bytes.empty()) {
+        error = "Frame exceeds the protocol size limit";
+        return false;
+    }
+    return serial.write_all(bytes.data(), bytes.size(), error);
+}
+
+ctrv::Frame make_ack(const ctrv::Frame& identity, const ctrv::Frame& received) {
+    auto ack = make_frame(identity, ctrv::MessageType::Ack, received.event_id);
+    ack.sequence = received.sequence;
+    ack.payload.push_back(static_cast<std::uint8_t>(received.type));
+    return ack;
+}
+
+void report_error(const std::string& message) {
+    std::cerr << "ctrv: " << message << '\n';
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    ctrv::AppConfig config;
+    config.serial.baud_rate = 115200;
+    config.cache_dir = default_cache_dir();
+    std::string config_path = ctrv::default_config_path();
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h") {
+            print_usage();
+            return 0;
+        }
+        if (std::string(argv[i]) == "--config") {
+            if (i + 1 >= argc) { print_usage(); return 2; }
+            config_path = argv[++i];
+        }
+    }
+    std::string error;
+    bool config_found = false;
+    if (!ctrv::load_config(config_path, config, config_found, error)) {
+        report_error(error);
+        return 2;
+    }
+    if (!config_found) {
+        if (!ctrv::save_config(config_path, config, error)) {
+            report_error(error);
+            return 1;
+        }
+        std::cout << "Created config file: " << config_path << '\n';
+    }
+
+    bool install_startup = false;
+    bool remove_startup = false;
+    bool write_config = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string argument = argv[i];
+        if (argument == "--config") { ++i; continue; }
+        if ((argument == "--port" || argument == "--baud" || argument == "--flow" ||
+             argument == "--cache") && i + 1 >= argc) {
+            print_usage();
+            return 2;
+        }
+        if (argument == "--port") {
+            config.serial.device = argv[++i];
+        } else if (argument == "--baud") {
+            if (!parse_uint(argv[++i], config.serial.baud_rate)) {
+                report_error("invalid baud rate");
+                return 2;
+            }
+        } else if (argument == "--flow") {
+            const std::string flow = argv[++i];
+            if (flow == "none") config.serial.flow_control = ctrv::FlowControl::None;
+            else if (flow == "hardware") config.serial.flow_control = ctrv::FlowControl::Hardware;
+            else { report_error("flow must be none or hardware"); return 2; }
+        } else if (argument == "--cache") {
+            config.cache_dir = argv[++i];
+        } else if (argument == "--no-tray") {
+            config.tray = false;
+        } else if (argument == "--tray") {
+            config.tray = true;
+        } else if (argument == "--install-autostart") {
+            install_startup = true;
+        } else if (argument == "--remove-autostart") {
+            remove_startup = true;
+        } else if (argument == "--write-config") {
+            write_config = true;
+        } else {
+            print_usage();
+            return 2;
+        }
+    }
+    if (install_startup && remove_startup) {
+        report_error("choose either --install-autostart or --remove-autostart");
+        return 2;
+    }
+    if (install_startup && config.serial.device.empty()) {
+        report_error("set 'port' in the config before enabling login startup");
+        return 2;
+    }
+    if (write_config || install_startup || remove_startup) {
+        config.autostart = install_startup || (config.autostart && !remove_startup);
+        if (!ctrv::save_config(config_path, config, error)) {
+            report_error(error);
+            return 1;
+        }
+        if (install_startup || remove_startup) {
+            const auto executable = executable_path();
+            if (executable.empty() || !ctrv::set_autostart(install_startup, executable, config_path, error)) {
+                report_error(executable.empty() ? "cannot determine executable path" : error);
+                return 1;
+            }
+        }
+        if (write_config) std::cout << "Saved config: " << config_path << '\n';
+        return 0;
+    }
+    if (config.serial.device.empty()) {
+        std::cerr << "ctrv: configure 'port' in " << config_path
+                  << " or run ctrv --port <COMx|/dev/tty*>\n";
+        return 2;
+    }
+    if (config.cache_dir.empty()) config.cache_dir = default_cache_dir();
+    if (config.autostart) {
+        const auto executable = executable_path();
+        if (!executable.empty() && !ctrv::set_autostart(true, executable, config_path, error)) {
+            report_error(error);
+        }
+    }
+    const auto& settings = config.serial;
+    const std::string& cache_dir = config.cache_dir;
+    if (settings.device.empty()) {
+        print_usage();
+        return 2;
+    }
+
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+
+    ctrv::SerialPort serial;
+    if (!serial.open(settings, error)) { report_error(error); return 1; }
+    ctrv::Clipboard clipboard;
+    if (!clipboard.open(error)) { report_error(error); return 1; }
+    ctrv::TrayIcon tray;
+    if (config.tray && !tray.create("等待对端", error)) {
+        report_error("tray unavailable: " + error);
+    }
+
+    ctrv::Frame identity;
+    identity.type = ctrv::MessageType::Hello;
+    std::random_device random;
+    for (auto& byte : identity.device_id) byte = static_cast<std::uint8_t>(random());
+
+    ctrv::StreamDecoder decoder;
+    ctrv::FileTransferSender sender;
+    ctrv::FileTransferReceiver receiver;
+    std::optional<ctrv::ClipboardContent> pending_local;
+    std::uint64_t local_revision = 0;
+    std::uint64_t next_event_id = 1;
+    std::uint64_t latest_remote_event = 0;
+    std::array<std::uint8_t, ctrv::kDeviceIdSize> peer_device_id{};
+    bool have_peer_id = false;
+    bool peer_ready = false;
+    bool paused = false;
+    std::uint64_t last_completed_remote_event = 0;
+    std::optional<ctrv::Frame> awaiting_ack;
+    auto ack_sent_at = std::chrono::steady_clock::time_point{};
+    unsigned int ack_retries = 0;
+    auto last_hello = std::chrono::steady_clock::time_point{};
+
+    std::cout << "ctrv listening on " << settings.device << " at "
+              << settings.baud_rate << " baud; Ctrl+C to stop\n";
+
+    while (running) {
+        error.clear();
+        if (!paused) {
+            clipboard.poll([&](const ctrv::ClipboardContent& content) {
+                pending_local = content;
+                ++local_revision;
+            });
+        }
+
+        std::array<std::uint8_t, 8192> input{};
+        const int count = serial.read(input.data(), input.size(), 10, error);
+        if (count < 0) {
+            report_error(error);
+            break;
+        }
+        if (count > 0) {
+            const auto frames = decoder.feed(input.data(), static_cast<std::size_t>(count));
+            for (const auto& frame : frames) {
+                if (frame.device_id == identity.device_id) continue;
+                if (frame.type != ctrv::MessageType::Hello &&
+                    frame.type != ctrv::MessageType::HelloAck &&
+                    (!have_peer_id || frame.device_id != peer_device_id)) continue;
+                if (frame.type == ctrv::MessageType::Hello ||
+                    frame.type == ctrv::MessageType::HelloAck) {
+                    if (!have_peer_id || peer_device_id != frame.device_id) {
+                        peer_device_id = frame.device_id;
+                        have_peer_id = true;
+                        latest_remote_event = 0;
+                        last_completed_remote_event = 0;
+                        receiver.cancel();
+                        sender.cancel();
+                        awaiting_ack.reset();
+                    }
+                }
+                if (frame.type == ctrv::MessageType::Hello) {
+                    peer_ready = true;
+                    if (!send_frame(serial, make_frame(identity, ctrv::MessageType::HelloAck), error)) {
+                        report_error(error);
+                        running = 0;
+                        break;
+                    }
+                } else if (frame.type == ctrv::MessageType::HelloAck) {
+                    peer_ready = true;
+                } else if (frame.type == ctrv::MessageType::Text) {
+                    if (paused) continue;
+                    if (frame.event_id <= latest_remote_event) continue;
+                    latest_remote_event = frame.event_id;
+                    std::string text(frame.payload.begin(), frame.payload.end());
+                    if (!clipboard.set_text(text, error)) report_error(error);
+                    else ++local_revision;
+                } else if (frame.type == ctrv::MessageType::FileManifest) {
+                    if (paused) {
+                        auto cancel = make_frame(identity, ctrv::MessageType::Cancel, frame.event_id);
+                        send_frame(serial, cancel, error);
+                        continue;
+                    }
+                    if (frame.event_id == latest_remote_event &&
+                        (receiver.active() || frame.event_id == last_completed_remote_event)) {
+                        send_frame(serial, make_ack(identity, frame), error);
+                        continue;
+                    }
+                    if (frame.event_id <= latest_remote_event) continue;
+                    if (receiver.active()) {
+                        auto cancel = make_frame(identity, ctrv::MessageType::Cancel,
+                                                 receiver.event_id());
+                        send_frame(serial, cancel, error);
+                    }
+                    latest_remote_event = frame.event_id;
+                    if (!receiver.begin(frame, cache_dir, local_revision, error)) {
+                        report_error(error);
+                        auto cancel = make_frame(identity, ctrv::MessageType::Cancel, frame.event_id);
+                        send_frame(serial, cancel, error);
+                    } else send_frame(serial, make_ack(identity, frame), error);
+                } else if (frame.type == ctrv::MessageType::FileChunk) {
+                    if (!receiver.append(frame, error)) {
+                        report_error(error);
+                        auto cancel = make_frame(identity, ctrv::MessageType::Cancel, frame.event_id);
+                        send_frame(serial, cancel, error);
+                        receiver.cancel();
+                    } else send_frame(serial, make_ack(identity, frame), error);
+                } else if (frame.type == ctrv::MessageType::TransferDone) {
+                    if (frame.event_id == last_completed_remote_event) {
+                        send_frame(serial, make_ack(identity, frame), error);
+                        continue;
+                    }
+                    std::vector<std::string> received_paths;
+                    bool update_clipboard = false;
+                    if (!receiver.finish(frame, received_paths, update_clipboard, error)) {
+                        report_error(error);
+                        auto cancel = make_frame(identity, ctrv::MessageType::Cancel, frame.event_id);
+                        send_frame(serial, cancel, error);
+                    } else {
+                        if (update_clipboard && frame.event_id == latest_remote_event &&
+                            receiver.local_revision() == local_revision) {
+                            if (!clipboard.set_files(received_paths, error)) report_error(error);
+                            else ++local_revision;
+                        }
+                        last_completed_remote_event = frame.event_id;
+                        send_frame(serial, make_ack(identity, frame), error);
+                    }
+                } else if (frame.type == ctrv::MessageType::Cancel) {
+                    if (sender.active() && sender.event_id() == frame.event_id) {
+                        sender.cancel();
+                        awaiting_ack.reset();
+                        report_error("peer cancelled file transfer");
+                    }
+                    if (awaiting_ack && awaiting_ack->event_id == frame.event_id) awaiting_ack.reset();
+                    if (receiver.active() && receiver.event_id() == frame.event_id) receiver.cancel();
+                } else if (frame.type == ctrv::MessageType::Ack) {
+                    if (awaiting_ack && frame.event_id == awaiting_ack->event_id &&
+                        frame.sequence == awaiting_ack->sequence && frame.payload.size() == 1 &&
+                        frame.payload[0] == static_cast<std::uint8_t>(awaiting_ack->type)) {
+                        if (awaiting_ack->type == ctrv::MessageType::TransferDone)
+                            std::cout << "sent clipboard file transfer " << frame.event_id << '\n';
+                        awaiting_ack.reset();
+                        ack_retries = 0;
+                    }
+                }
+            }
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (!peer_ready && (last_hello.time_since_epoch().count() == 0 ||
+                            now - last_hello >= std::chrono::seconds(2))) {
+            if (!send_frame(serial, make_frame(identity, ctrv::MessageType::Hello), error)) {
+                report_error(error);
+                break;
+            }
+            last_hello = now;
+        }
+
+        if (peer_ready && pending_local && !sender.active() && !awaiting_ack) {
+            auto content = std::move(*pending_local);
+            pending_local.reset();
+            const std::uint64_t event_id = next_event_id++;
+            if (content.kind == ctrv::ClipboardContent::Kind::Text) {
+                if (content.text.size() > ctrv::kMaxPayloadSize) {
+                    report_error("clipboard text exceeds the 64 KiB protocol limit");
+                } else {
+                    auto frame = make_frame(identity, ctrv::MessageType::Text, event_id);
+                    frame.payload.assign(content.text.begin(), content.text.end());
+                    if (!send_frame(serial, frame, error)) report_error(error);
+                }
+            } else {
+                if (!sender.begin(content.files, identity, event_id, error)) report_error(error);
+            }
+        }
+
+        if (awaiting_ack && now - ack_sent_at >= std::chrono::milliseconds(700)) {
+            if (ack_retries >= 5) {
+                report_error("file transfer acknowledgement timed out");
+                auto cancel = make_frame(identity, ctrv::MessageType::Cancel, awaiting_ack->event_id);
+                send_frame(serial, cancel, error);
+                sender.cancel();
+                awaiting_ack.reset();
+            } else {
+                if (!send_frame(serial, *awaiting_ack, error)) {
+                    report_error(error);
+                    sender.cancel();
+                    awaiting_ack.reset();
+                } else {
+                    ++ack_retries;
+                    ack_sent_at = now;
+                }
+            }
+        }
+
+        if (peer_ready && sender.active() && !awaiting_ack) {
+            ctrv::Frame frame;
+            bool finished = false;
+            if (!sender.next_frame(frame, finished, error)) {
+                report_error(error);
+                auto cancel = make_frame(identity, ctrv::MessageType::Cancel, sender.event_id());
+                send_frame(serial, cancel, error);
+                sender.cancel();
+            } else if (!send_frame(serial, frame, error)) {
+                report_error(error);
+                sender.cancel();
+            } else {
+                (void)finished;
+                awaiting_ack = frame;
+                ack_sent_at = std::chrono::steady_clock::now();
+                ack_retries = 0;
+            }
+        }
+
+        std::string status = peer_ready ? "已连接" : "等待对端";
+        if (!serial.is_open()) status = "串口已断开";
+        const auto action = tray.poll(status, paused, config.autostart);
+        if (action == ctrv::UiAction::TogglePause) {
+            paused = !paused;
+            if (paused) {
+                pending_local.reset();
+                std::uint64_t transfer_id = sender.active() ? sender.event_id() : 0;
+                if (awaiting_ack) transfer_id = awaiting_ack->event_id;
+                if (transfer_id != 0) {
+                    auto cancel = make_frame(identity, ctrv::MessageType::Cancel, transfer_id);
+                    send_frame(serial, cancel, error);
+                }
+                sender.cancel();
+                receiver.cancel();
+                awaiting_ack.reset();
+            }
+            std::cout << (paused ? "clipboard sync paused\n" : "clipboard sync resumed\n");
+        } else if (action == ctrv::UiAction::ToggleAutostart) {
+            const bool previous = config.autostart;
+            config.autostart = !previous;
+            const auto executable = executable_path();
+            if (executable.empty() || !ctrv::set_autostart(config.autostart, executable,
+                                                            config_path, error) ||
+                !ctrv::save_config(config_path, config, error)) {
+                const std::string reason = error.empty() ? "cannot determine executable path" : error;
+                config.autostart = previous;
+                std::string ignored;
+                if (!executable.empty()) ctrv::set_autostart(previous, executable, config_path, ignored);
+                report_error(reason);
+            }
+        } else if (action == ctrv::UiAction::Quit) {
+            running = 0;
+        }
+    }
+
+    receiver.cancel();
+    sender.cancel();
+    tray.destroy();
+    serial.close();
+    return 0;
+}

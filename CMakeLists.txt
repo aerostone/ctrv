@@ -1,0 +1,69 @@
+cmake_minimum_required(VERSION 3.18)
+project(ctrv LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CTRV_SOURCES
+    src/main.cpp
+    src/protocol.cpp
+    src/file_transfer.cpp
+    src/serial_port.cpp
+)
+
+if(WIN32)
+    list(APPEND CTRV_SOURCES src/platform/windows/clipboard_win32.cpp src/platform/windows/runtime_ui_win32.cpp)
+else()
+    find_package(X11 REQUIRED)
+    find_library(XFIXES_LIBRARY Xfixes REQUIRED)
+    list(APPEND CTRV_SOURCES src/platform/linux/clipboard_x11.cpp src/platform/linux/runtime_ui_x11.cpp)
+endif()
+
+add_executable(ctrv ${CTRV_SOURCES})
+target_include_directories(ctrv PRIVATE include)
+
+if(WIN32)
+    target_link_libraries(ctrv PRIVATE user32 shell32 advapi32)
+else()
+    target_include_directories(ctrv PRIVATE ${X11_INCLUDE_DIR})
+    target_link_libraries(ctrv PRIVATE ${X11_LIBRARIES} ${XFIXES_LIBRARY})
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+        target_link_libraries(ctrv PRIVATE stdc++fs)
+    endif()
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(protocol_test src/protocol.cpp tests/protocol_test.cpp)
+    target_include_directories(protocol_test PRIVATE include)
+    add_test(NAME protocol_test COMMAND protocol_test)
+
+    add_executable(config_test src/config.cpp tests/config_test.cpp)
+    target_include_directories(config_test PRIVATE include)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+        target_link_libraries(config_test PRIVATE stdc++fs)
+    endif()
+    add_test(NAME config_test COMMAND config_test)
+
+    add_executable(file_transfer_test src/protocol.cpp src/file_transfer.cpp tests/file_transfer_test.cpp)
+    target_include_directories(file_transfer_test PRIVATE include)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+        target_link_libraries(file_transfer_test PRIVATE stdc++fs)
+    endif()
+    add_test(NAME file_transfer_test COMMAND file_transfer_test)
+    if(NOT WIN32)
+        add_executable(serial_port_test src/serial_port.cpp tests/serial_port_test.cpp)
+        target_include_directories(serial_port_test PRIVATE include)
+        target_link_libraries(serial_port_test PRIVATE util)
+        add_test(NAME serial_port_test COMMAND serial_port_test)
+
+        add_executable(autostart_test src/platform/linux/runtime_ui_x11.cpp tests/autostart_test.cpp)
+        target_include_directories(autostart_test PRIVATE include ${X11_INCLUDE_DIR})
+        target_link_libraries(autostart_test PRIVATE ${X11_LIBRARIES})
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+            target_link_libraries(autostart_test PRIVATE stdc++fs)
+        endif()
+        add_test(NAME autostart_test COMMAND autostart_test)
+    endif()
+endif()

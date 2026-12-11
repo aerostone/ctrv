@@ -1,0 +1,105 @@
+name: Build applications
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install X11 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libx11-dev libxfixes-dev
+
+      - name: Configure
+        run: cmake -S . -B build-linux -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build and test
+        run: |
+          cmake --build build-linux --parallel
+          ctest --test-dir build-linux --output-on-failure
+
+      - name: Build release application
+        run: |
+          cmake -S . -B build-linux-release -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux-release --parallel
+
+      - name: Package Linux application
+        run: |
+          mkdir -p dist/ctrv-linux-x64
+          cp build-linux-release/ctrv dist/ctrv-linux-x64/
+          cp README.md dist/ctrv-linux-x64/
+          tar -C dist -czf dist/ctrv-linux-x64.tar.gz ctrv-linux-x64
+          sha256sum dist/ctrv-linux-x64.tar.gz > dist/ctrv-linux-x64.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ctrv-linux-x64
+          path: |
+            dist/ctrv-linux-x64.tar.gz
+            dist/ctrv-linux-x64.tar.gz.sha256
+
+  windows:
+    name: Windows x64
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
+
+      - name: Build and test
+        shell: cmd
+        run: |
+          cmake --build build-win --config Debug --parallel
+          ctest --test-dir build-win -C Debug --output-on-failure
+
+      - name: Build release application
+        run: cmake --build build-win --config Release --target ctrv --parallel
+
+      - name: Package Windows application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist/ctrv-windows-x64 | Out-Null
+          Copy-Item build-win/Release/ctrv.exe dist/ctrv-windows-x64/
+          Copy-Item README.md dist/ctrv-windows-x64/
+          Compress-Archive -Path dist/ctrv-windows-x64/* -DestinationPath dist/ctrv-windows-x64.zip -Force
+          $hash = (Get-FileHash dist/ctrv-windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ctrv-windows-x64.zip" | Set-Content dist/ctrv-windows-x64.zip.sha256 -NoNewline
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ctrv-windows-x64
+          path: |
+            dist/ctrv-windows-x64.zip
+            dist/ctrv-windows-x64.zip.sha256
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release with application packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
