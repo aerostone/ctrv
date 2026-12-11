@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(CTRV_SOURCES
     src/main.cpp
+    src/config.cpp
     src/protocol.cpp
     src/file_transfer.cpp
     src/serial_port.cpp
