@@ -165,6 +165,11 @@ void report_error(const std::string& message) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    // All user-facing narrow string literals are UTF-8. Match the attached
+    // console code page so Chinese text is rendered correctly on Windows.
+    SetConsoleOutputCP(CP_UTF8);
+#endif
     ctrv::AppConfig config;
     config.serial.baud_rate = 115200;
     config.cache_dir = default_cache_dir();
