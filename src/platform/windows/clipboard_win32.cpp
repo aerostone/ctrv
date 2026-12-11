@@ -71,6 +71,7 @@ bool read_files(std::vector<std::string>& files) {
 struct Clipboard::Impl {
     HWND window = nullptr;
     std::wstring class_name;
+    DWORD last_sequence = 0;
     DWORD last_written_sequence = 0;
     std::string owned_text;
     std::vector<std::wstring> owned_files;
@@ -112,18 +113,29 @@ bool Clipboard::open(std::string& error) {
         impl_->window = nullptr;
         return false;
     }
+    // Baseline: content already on the clipboard at startup is not a change.
+    impl_->last_sequence = GetClipboardSequenceNumber();
     return true;
 }
 
 void Clipboard::poll(const ChangeHandler& on_change) {
     if (!impl_->window) return;
+    // Keep the listener window responsive. Detection itself is done via the
+    // clipboard sequence number below, because WM_CLIPBOARDUPDATE delivery to
+    // the message-only window has been observed to be unreliable.
     MSG message{};
     while (PeekMessageW(&message, impl_->window, 0, 0, PM_REMOVE)) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
-        if (message.message != WM_CLIPBOARDUPDATE ||
-            GetClipboardSequenceNumber() == impl_->last_written_sequence) continue;
-        if (!OpenClipboard(impl_->window)) continue;
+    }
+    const DWORD sequence = GetClipboardSequenceNumber();
+    if (sequence == impl_->last_sequence || sequence == impl_->last_written_sequence) return;
+    // The clipboard may be briefly held by another process; retry a few times.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!OpenClipboard(impl_->window)) {
+            Sleep(25);
+            continue;
+        }
         ClipboardContent content;
         bool available = false;
         if (IsClipboardFormatAvailable(CF_HDROP)) {
@@ -140,8 +152,12 @@ void Clipboard::poll(const ChangeHandler& on_change) {
             }
         }
         CloseClipboard();
+        impl_->last_sequence = sequence;
         if (available && on_change) on_change(content);
+        return;
     }
+    // Could not open the clipboard: keep the old sequence so the pending
+    // change is retried on the next poll instead of being lost.
 }
 
 bool Clipboard::set_text(const std::string& text, std::string& error) {
