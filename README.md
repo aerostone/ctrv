@@ -74,6 +74,14 @@ tray = true
 
 如果配置文件已填写端口，也可只运行 `ctrv --install-autostart`。移除启动项运行 `ctrv --remove-autostart`。Linux 使用 XDG 桌面自启动项；Windows 写入当前用户的 Run 注册表项。托盘菜单也可暂停/恢复剪贴板同步、切换登录自启动或退出程序。`--port`、`--baud`、`--flow`、`--cache` 可临时覆盖配置；添加 `--write-config` 可保存这些值。`--flow hardware` 启用 RTS/CTS。Linux 账户需有对应串口设备的读写权限。程序应运行在当前桌面用户会话。
 
+排查问题时可以开启调试日志：
+
+```sh
+./ctrv --debug
+```
+
+Linux 默认日志写入 `~/.local/state/ctrv/ctrv.log`（设置了 `XDG_STATE_HOME` 时使用该目录），Windows 默认写入 `%LOCALAPPDATA%\\CTRV\\logs\\ctrv.log`。程序启动时会打印实际日志路径。也可以用 `--log <文件>` 指定路径（它会同时开启调试模式），例如 `./ctrv --debug --log /tmp/ctrv.log`。日志记录串口连接、对端握手、剪贴板事件大小、文件传输进度、重试和错误，不记录剪贴板正文或文件内容；单个日志达到 1 MiB 后保留上一份为 `.1`。
+
 ## 交叉编译与 Windows 构建
 
 使用 Visual Studio 2022 或其他支持 C++17 的 Windows CMake 工具链：

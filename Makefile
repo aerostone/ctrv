@@ -15,7 +15,7 @@ RUNTIME_SOURCE := src/platform/linux/runtime_ui_x11.cpp
 RUNTIME_LIBS := $(shell pkg-config --libs x11)
 endif
 
-APP_SOURCES := src/main.cpp src/config.cpp src/protocol.cpp src/file_transfer.cpp src/serial_port.cpp $(PLATFORM_SOURCE) $(RUNTIME_SOURCE)
+APP_SOURCES := src/main.cpp src/debug_log.cpp src/config.cpp src/protocol.cpp src/file_transfer.cpp src/serial_port.cpp $(PLATFORM_SOURCE) $(RUNTIME_SOURCE)
 
 .PHONY: all test clean
 

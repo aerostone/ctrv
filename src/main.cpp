@@ -1,5 +1,6 @@
 #include "ctrv/clipboard.hpp"
 #include "ctrv/config.hpp"
+#include "ctrv/debug_log.hpp"
 #include "ctrv/file_transfer.hpp"
 #include "ctrv/protocol.hpp"
 #include "ctrv/runtime_ui.hpp"
@@ -30,6 +31,7 @@
 namespace {
 
 volatile std::sig_atomic_t running = 1;
+ctrv::DebugLog* active_log = nullptr;
 void handle_signal(int) { running = 0; }
 
 void print_usage() {
@@ -37,11 +39,13 @@ void print_usage() {
                  "       [--flow none|hardware] [--cache <path>] [--no-tray]\n"
                  "       ctrv --install-autostart | --remove-autostart\n"
                  "       ctrv --write-config | --list-ports | --help\n"
+                 "       ctrv --debug [--log <file>]\n"
                  "\n"
                  "首次运行会生成配置文件并显示设置步骤。\n"
                  "保存串口: ctrv --port <COMx|/dev/tty*> --write-config\n"
                  "安装登录启动: ctrv --install-autostart [--port <device>]\n"
-                 "移除登录启动: ctrv --remove-autostart\n";
+                 "移除登录启动: ctrv --remove-autostart\n"
+                 "调试日志: ctrv --debug [--log <file>]\n";
 }
 
 void print_serial_ports() {
@@ -155,6 +159,7 @@ ctrv::Frame make_ack(const ctrv::Frame& identity, const ctrv::Frame& received) {
 
 void report_error(const std::string& message) {
     std::cerr << "ctrv: " << message << '\n';
+    if (active_log) active_log->write("ERROR", message);
 }
 
 } // namespace
@@ -165,6 +170,8 @@ int main(int argc, char** argv) {
     config.cache_dir = default_cache_dir();
     std::string config_path = ctrv::default_config_path();
     bool list_ports = false;
+    bool debug_enabled = false;
+    std::string log_path;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h") {
             print_usage();
@@ -175,6 +182,12 @@ int main(int argc, char** argv) {
             config_path = argv[++i];
         } else if (std::string(argv[i]) == "--list-ports") {
             list_ports = true;
+        } else if (std::string(argv[i]) == "--debug") {
+            debug_enabled = true;
+        } else if (std::string(argv[i]) == "--log") {
+            if (i + 1 >= argc) { print_usage(); return 2; }
+            debug_enabled = true;
+            log_path = argv[++i];
         }
     }
     if (list_ports) {
@@ -182,10 +195,27 @@ int main(int argc, char** argv) {
         return 0;
     }
     std::string error;
+    ctrv::DebugLog debug_log;
+    if (debug_enabled) {
+        if (!debug_log.open(log_path, error)) {
+            report_error(error);
+            return 1;
+        }
+        active_log = &debug_log;
+        debug_log.write("INFO", "process started; config=" + config_path);
+        std::cout << "Debug log: " << debug_log.path() << '\n';
+    }
     bool config_found = false;
     if (!ctrv::load_config(config_path, config, config_found, error)) {
         report_error(error);
         return 2;
+    }
+    if (debug_enabled) {
+        debug_log.write("INFO", "config loaded=" + std::string(config_found ? "yes" : "no") +
+            "; port=" + (config.serial.device.empty() ? "<unset>" : config.serial.device) +
+            "; baud=" + std::to_string(config.serial.baud_rate) +
+            "; flow=" + (config.serial.flow_control == ctrv::FlowControl::Hardware ? "hardware" : "none") +
+            "; tray=" + (config.tray ? "enabled" : "disabled"));
     }
     if (!config_found) {
         if (!ctrv::save_config(config_path, config, error)) {
@@ -201,6 +231,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--config") { ++i; continue; }
+        if (argument == "--debug") continue;
+        if (argument == "--log") { ++i; continue; }
         if (argument == "--list-ports") continue;
         if ((argument == "--port" || argument == "--baud" || argument == "--flow" ||
              argument == "--cache") && i + 1 >= argc) {
@@ -257,6 +289,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        if (debug_enabled) debug_log.write("INFO", "configuration/startup command completed");
         if (write_config) std::cout << "Saved config: " << config_path << '\n';
         return 0;
     }
@@ -283,8 +316,10 @@ int main(int argc, char** argv) {
 
     ctrv::SerialPort serial;
     if (!serial.open(settings, error)) { report_error(error); return 1; }
+    if (debug_enabled) debug_log.write("INFO", "serial port opened: " + settings.device);
     ctrv::Clipboard clipboard;
     if (!clipboard.open(error)) { report_error(error); return 1; }
+    if (debug_enabled) debug_log.write("INFO", "clipboard listener initialized");
     ctrv::TrayIcon tray;
     if (config.tray && !tray.create("等待对端", error)) {
         report_error("tray unavailable: " + error);
@@ -314,6 +349,7 @@ int main(int argc, char** argv) {
 
     std::cout << "ctrv listening on " << settings.device << " at "
               << settings.baud_rate << " baud; Ctrl+C to stop\n";
+    if (debug_enabled) debug_log.write("INFO", "clipboard bridge loop started");
 
     while (running) {
         error.clear();
@@ -321,6 +357,15 @@ int main(int argc, char** argv) {
             clipboard.poll([&](const ctrv::ClipboardContent& content) {
                 pending_local = content;
                 ++local_revision;
+                if (debug_enabled) {
+                    if (content.kind == ctrv::ClipboardContent::Kind::Text) {
+                        debug_log.write("INFO", "local text copied; bytes=" +
+                            std::to_string(content.text.size()));
+                    } else {
+                        debug_log.write("INFO", "local file list copied; count=" +
+                            std::to_string(content.files.size()));
+                    }
+                }
             });
         }
 
@@ -350,6 +395,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (frame.type == ctrv::MessageType::Hello) {
+                    if (debug_enabled) debug_log.write("INFO", "peer hello received");
                     peer_ready = true;
                     if (!send_frame(serial, make_frame(identity, ctrv::MessageType::HelloAck), error)) {
                         report_error(error);
@@ -357,15 +403,20 @@ int main(int argc, char** argv) {
                         break;
                     }
                 } else if (frame.type == ctrv::MessageType::HelloAck) {
+                    if (debug_enabled) debug_log.write("INFO", "peer handshake acknowledged");
                     peer_ready = true;
                 } else if (frame.type == ctrv::MessageType::Text) {
                     if (paused) continue;
                     if (frame.event_id <= latest_remote_event) continue;
                     latest_remote_event = frame.event_id;
                     std::string text(frame.payload.begin(), frame.payload.end());
+                    if (debug_enabled) debug_log.write("INFO", "remote text received; bytes=" +
+                        std::to_string(text.size()));
                     if (!clipboard.set_text(text, error)) report_error(error);
                     else ++local_revision;
                 } else if (frame.type == ctrv::MessageType::FileManifest) {
+                    if (debug_enabled) debug_log.write("INFO", "remote file transfer started; event=" +
+                        std::to_string(frame.event_id));
                     if (paused) {
                         auto cancel = make_frame(identity, ctrv::MessageType::Cancel, frame.event_id);
                         send_frame(serial, cancel, error);
@@ -389,6 +440,9 @@ int main(int argc, char** argv) {
                         send_frame(serial, cancel, error);
                     } else send_frame(serial, make_ack(identity, frame), error);
                 } else if (frame.type == ctrv::MessageType::FileChunk) {
+                    if (debug_enabled) debug_log.write("DEBUG", "remote file chunk; sequence=" +
+                        std::to_string(frame.sequence) + "; frame_bytes=" +
+                        std::to_string(frame.payload.size()));
                     if (!receiver.append(frame, error)) {
                         report_error(error);
                         auto cancel = make_frame(identity, ctrv::MessageType::Cancel, frame.event_id);
@@ -407,6 +461,9 @@ int main(int argc, char** argv) {
                         auto cancel = make_frame(identity, ctrv::MessageType::Cancel, frame.event_id);
                         send_frame(serial, cancel, error);
                     } else {
+                        if (debug_enabled) debug_log.write("INFO", "remote file transfer completed; event=" +
+                            std::to_string(frame.event_id) + "; files=" +
+                            std::to_string(received_paths.size()));
                         if (update_clipboard && frame.event_id == latest_remote_event &&
                             receiver.local_revision() == local_revision) {
                             if (!clipboard.set_files(received_paths, error)) report_error(error);
@@ -429,6 +486,9 @@ int main(int argc, char** argv) {
                         frame.payload[0] == static_cast<std::uint8_t>(awaiting_ack->type)) {
                         if (awaiting_ack->type == ctrv::MessageType::TransferDone)
                             std::cout << "sent clipboard file transfer " << frame.event_id << '\n';
+                        if (debug_enabled) debug_log.write("DEBUG", "frame acknowledged; event=" +
+                            std::to_string(frame.event_id) + "; sequence=" +
+                            std::to_string(frame.sequence));
                         awaiting_ack.reset();
                         ack_retries = 0;
                     }
@@ -443,6 +503,7 @@ int main(int argc, char** argv) {
                 report_error(error);
                 break;
             }
+            if (debug_enabled) debug_log.write("DEBUG", "peer discovery hello sent");
             last_hello = now;
         }
 
@@ -457,9 +518,14 @@ int main(int argc, char** argv) {
                     auto frame = make_frame(identity, ctrv::MessageType::Text, event_id);
                     frame.payload.assign(content.text.begin(), content.text.end());
                     if (!send_frame(serial, frame, error)) report_error(error);
+                    else if (debug_enabled) debug_log.write("INFO", "local text sent; event=" +
+                        std::to_string(event_id) + "; bytes=" +
+                        std::to_string(frame.payload.size()));
                 }
             } else {
                 if (!sender.begin(content.files, identity, event_id, error)) report_error(error);
+                else if (debug_enabled) debug_log.write("INFO", "local file transfer started; event=" +
+                    std::to_string(event_id) + "; files=" + std::to_string(content.files.size()));
             }
         }
 
@@ -477,6 +543,10 @@ int main(int argc, char** argv) {
                     awaiting_ack.reset();
                 } else {
                     ++ack_retries;
+                    if (debug_enabled) debug_log.write("WARN", "acknowledgement retry=" +
+                        std::to_string(ack_retries) + "; event=" +
+                        std::to_string(awaiting_ack->event_id) + "; sequence=" +
+                        std::to_string(awaiting_ack->sequence));
                     ack_sent_at = now;
                 }
             }
@@ -494,6 +564,10 @@ int main(int argc, char** argv) {
                 report_error(error);
                 sender.cancel();
             } else {
+                if (debug_enabled) debug_log.write("DEBUG", "local file frame sent; event=" +
+                    std::to_string(frame.event_id) + "; sequence=" +
+                    std::to_string(frame.sequence) + "; type=" +
+                    std::to_string(static_cast<unsigned int>(frame.type)));
                 (void)finished;
                 awaiting_ack = frame;
                 ack_sent_at = std::chrono::steady_clock::now();
@@ -519,6 +593,8 @@ int main(int argc, char** argv) {
                 awaiting_ack.reset();
             }
             std::cout << (paused ? "clipboard sync paused\n" : "clipboard sync resumed\n");
+            if (debug_enabled) debug_log.write("INFO", paused ? "clipboard sync paused" :
+                                                "clipboard sync resumed");
         } else if (action == ctrv::UiAction::ToggleAutostart) {
             const bool previous = config.autostart;
             config.autostart = !previous;
@@ -541,5 +617,6 @@ int main(int argc, char** argv) {
     sender.cancel();
     tray.destroy();
     serial.close();
+    if (debug_enabled) debug_log.write("INFO", "process stopped");
     return 0;
 }
