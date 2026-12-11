@@ -25,7 +25,19 @@ ctest --test-dir build-cmake --output-on-failure
 
 ## 运行
 
-首次运行会创建用户配置文件：Linux 默认在 `~/.config/ctrv/ctrv.conf`，Windows 默认在 `%APPDATA%\\CTRV\\ctrv.conf`。配置文件示例：
+第一次直接启动 `ctrv` 时，程序会自动创建配置文件并打印下一步命令，然后正常退出。Linux 默认路径是 `~/.config/ctrv/ctrv.conf`，Windows 默认路径是 `%APPDATA%\\CTRV\\ctrv.conf`。串口端口因每台机器不同，首次启动不会猜测端口。
+
+可以直接用命令设置并保存端口：
+
+```sh
+# Linux 示例
+./ctrv --port /dev/ttyUSB0 --write-config
+
+# Windows PowerShell 示例
+.\\ctrv.exe --port COM3 --write-config
+```
+
+也可以编辑自动生成的配置文件，填写本机端口。配置文件示例：
 
 ```ini
 port = "/dev/ttyUSB0"
@@ -36,13 +48,25 @@ autostart = false
 tray = true
 ```
 
-在两台机器上分别设置自己的串口端口，然后启动：
+在两台机器上分别设置自己的串口端口，然后启动程序。以下 `./ctrv` 指解压后的发布包；如果是源码构建，请使用 `./build/ctrv`：
 
 ```sh
-./build/ctrv
+./ctrv
 ```
 
-托盘菜单可暂停/恢复剪贴板同步、切换登录自启动或退出程序。Linux 使用 XDG 桌面自启动项；Windows 写入当前用户的 Run 注册表项。也可以通过 `ctrv --install-autostart` / `ctrv --remove-autostart` 管理启动项；启用前需先在配置文件填写端口。命令行 `--port`、`--baud`、`--flow`、`--cache` 可临时覆盖配置，`--write-config` 保存当前值。`--flow hardware` 启用 RTS/CTS。Linux 账户需有对应串口设备的读写权限。程序应运行在当前桌面用户会话。
+如果还没有保存配置，也可以直接运行 `./ctrv --port /dev/ttyUSB0` 临时指定端口；要保存端口请加 `--write-config`。Windows 将示例中的端口换成 `COM3` 等实际端口。
+
+登录时自动启动可由程序安装启动项。下面的命令会保存端口并安装启动项：
+
+```sh
+# Linux
+./ctrv --port /dev/ttyUSB0 --install-autostart
+
+# Windows PowerShell
+.\\ctrv.exe --port COM3 --install-autostart
+```
+
+如果配置文件已填写端口，也可只运行 `ctrv --install-autostart`。移除启动项运行 `ctrv --remove-autostart`。Linux 使用 XDG 桌面自启动项；Windows 写入当前用户的 Run 注册表项。托盘菜单也可暂停/恢复剪贴板同步、切换登录自启动或退出程序。`--port`、`--baud`、`--flow`、`--cache` 可临时覆盖配置；添加 `--write-config` 可保存这些值。`--flow hardware` 启用 RTS/CTS。Linux 账户需有对应串口设备的读写权限。程序应运行在当前桌面用户会话。
 
 ## 交叉编译与 Windows 构建
 

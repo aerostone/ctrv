@@ -35,8 +35,25 @@ void handle_signal(int) { running = 0; }
 void print_usage() {
     std::cout << "Usage: ctrv [--config <file>] [--port <COMx|/dev/tty*>] [--baud <rate>]\n"
                  "       [--flow none|hardware] [--cache <path>] [--no-tray]\n"
-                 "       ctrv --install-autostart | --remove-autostart | --write-config\n"
-                 "       ctrv --help\n";
+                 "       ctrv --install-autostart | --remove-autostart\n"
+                 "       ctrv --write-config | --help\n"
+                 "\n"
+                 "首次运行会生成配置文件并显示设置步骤。\n"
+                 "保存串口: ctrv --port <COMx|/dev/tty*> --write-config\n"
+                 "安装登录启动: ctrv --install-autostart [--port <device>]\n"
+                 "移除登录启动: ctrv --remove-autostart\n";
+}
+
+void print_port_setup(const std::string& config_path, bool first_run) {
+    if (first_run) std::cout << "\nCTRV 配置文件已创建，请设置串口后启动。\n";
+    else std::cout << "\n尚未配置串口。\n";
+    std::cout << "配置文件: " << config_path << "\n"
+                 "设置并保存端口，例如:\n"
+                 "  Linux:   ctrv --port /dev/ttyUSB0 --write-config\n"
+                 "  Windows: ctrv.exe --port COM3 --write-config\n"
+                 "然后运行 ctrv（Windows 运行 ctrv.exe）。\n"
+                 "也可用一条命令保存端口并安装登录启动:\n"
+                 "  ctrv --port <设备名> --install-autostart\n";
 }
 
 std::string executable_path() {
@@ -218,9 +235,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (config.serial.device.empty()) {
-        std::cerr << "ctrv: configure 'port' in " << config_path
-                  << " or run ctrv --port <COMx|/dev/tty*>\n";
-        return 2;
+        print_port_setup(config_path, !config_found);
+        return config_found ? 2 : 0;
     }
     if (config.cache_dir.empty()) config.cache_dir = default_cache_dir();
     if (config.autostart) {
