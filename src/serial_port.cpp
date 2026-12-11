@@ -12,6 +12,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <devguid.h>
 #include <setupapi.h>
 #else
 #include <cerrno>
@@ -91,8 +92,8 @@ bool baud_constant(unsigned int baud, speed_t& result) {
 std::vector<SerialPortInfo> enumerate_serial_ports() {
     std::vector<SerialPortInfo> ports;
 #ifdef _WIN32
-    const HDEVINFO devices = SetupDiGetClassDevsW(nullptr, L"Ports", nullptr,
-                                                  DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    const HDEVINFO devices = SetupDiGetClassDevsW(&GUID_DEVCLASS_PORTS, nullptr, nullptr,
+                                                  DIGCF_PRESENT);
     if (devices == INVALID_HANDLE_VALUE) return ports;
 
     for (DWORD index = 0;; ++index) {
@@ -118,7 +119,8 @@ std::vector<SerialPortInfo> enumerate_serial_ports() {
         if (result != ERROR_SUCCESS || value_type != REG_SZ ||
             wcsncmp(port_name, L"COM", 3) != 0) continue;
         const wchar_t* digits = port_name + 3;
-        if (!*digits || !std::all_of(digits, port_name + wcslen(port_name),
+        const std::wstring number(digits);
+        if (number.empty() || !std::all_of(number.begin(), number.end(),
                 [](wchar_t value) { return value >= L'0' && value <= L'9'; })) continue;
 
         auto to_utf8 = [](const wchar_t* value) {
