@@ -3,6 +3,7 @@
 #include "test_check.hpp"
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,7 @@ static std::string read_all(const fs::path& path) {
 }
 
 int main() {
+    std::cerr << "create files" << std::endl;
     const auto root = fs::temp_directory_path() / fs::u8path("ctrv-file-transfer-test");
     fs::remove_all(root);
     fs::create_directories(root / "source-a");
@@ -39,16 +41,24 @@ int main() {
         (root / "source-b" / "same.bin").u8string(),
         (root / "source-b" / "empty.dat").u8string(),
     };
+    std::cerr << "begin sender" << std::endl;
     CHECK(sender.begin(sources, identity, 77, error));
+    std::cerr << "sender ready" << std::endl;
 
     ctrv::FileTransferReceiver receiver;
     bool have_manifest = false;
     bool finished = false;
-    while (!finished) {
+    for (std::size_t iteration = 0; !finished; ++iteration) {
+        CHECK(iteration < 1000);
         ctrv::Frame frame;
+        std::cerr << "request frame " << iteration << std::endl;
         CHECK(sender.next_frame(frame, finished, error));
+        std::cerr << "frame " << iteration << " type " << static_cast<int>(frame.type)
+                  << " sequence " << frame.sequence << std::endl;
         if (frame.type == ctrv::MessageType::FileManifest) {
+            std::cerr << "begin receiver" << std::endl;
             CHECK(receiver.begin(frame, (root / "cache").u8string(), 5, error));
+            std::cerr << "receiver ready" << std::endl;
             have_manifest = true;
         } else if (frame.type == ctrv::MessageType::FileChunk) {
             CHECK(receiver.append(frame, error));
