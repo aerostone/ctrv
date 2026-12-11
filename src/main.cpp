@@ -36,12 +36,28 @@ void print_usage() {
     std::cout << "Usage: ctrv [--config <file>] [--port <COMx|/dev/tty*>] [--baud <rate>]\n"
                  "       [--flow none|hardware] [--cache <path>] [--no-tray]\n"
                  "       ctrv --install-autostart | --remove-autostart\n"
-                 "       ctrv --write-config | --help\n"
+                 "       ctrv --write-config | --list-ports | --help\n"
                  "\n"
                  "首次运行会生成配置文件并显示设置步骤。\n"
                  "保存串口: ctrv --port <COMx|/dev/tty*> --write-config\n"
                  "安装登录启动: ctrv --install-autostart [--port <device>]\n"
                  "移除登录启动: ctrv --remove-autostart\n";
+}
+
+void print_serial_ports() {
+    const auto ports = ctrv::enumerate_serial_ports();
+    if (ports.empty()) {
+        std::cout << "未发现可用串口。请连接串口设备后重试。\n";
+        return;
+    }
+    std::cout << "发现以下串口:\n";
+    for (const auto& port : ports) {
+        std::cout << "  " << port.device;
+        if (!port.description.empty() && port.description != port.device) {
+            std::cout << " - " << port.description;
+        }
+        std::cout << "\n";
+    }
 }
 
 void print_port_setup(const std::string& config_path, bool first_run) {
@@ -54,6 +70,8 @@ void print_port_setup(const std::string& config_path, bool first_run) {
                  "然后运行 ctrv（Windows 运行 ctrv.exe）。\n"
                  "也可用一条命令保存端口并安装登录启动:\n"
                  "  ctrv --port <设备名> --install-autostart\n";
+    print_serial_ports();
+    std::cout << "查看串口列表: ctrv --list-ports\n";
 }
 
 std::string executable_path() {
@@ -146,6 +164,7 @@ int main(int argc, char** argv) {
     config.serial.baud_rate = 115200;
     config.cache_dir = default_cache_dir();
     std::string config_path = ctrv::default_config_path();
+    bool list_ports = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h") {
             print_usage();
@@ -154,7 +173,13 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--config") {
             if (i + 1 >= argc) { print_usage(); return 2; }
             config_path = argv[++i];
+        } else if (std::string(argv[i]) == "--list-ports") {
+            list_ports = true;
         }
+    }
+    if (list_ports) {
+        print_serial_ports();
+        return 0;
     }
     std::string error;
     bool config_found = false;
@@ -176,6 +201,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--config") { ++i; continue; }
+        if (argument == "--list-ports") continue;
         if ((argument == "--port" || argument == "--baud" || argument == "--flow" ||
              argument == "--cache") && i + 1 >= argc) {
             print_usage();

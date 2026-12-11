@@ -2,12 +2,17 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cwchar>
+#include <filesystem>
+#include <string>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <setupapi.h>
 #else
 #include <cerrno>
 #include <cstring>
@@ -82,6 +87,89 @@ bool baud_constant(unsigned int baud, speed_t& result) {
 #endif
 
 } // namespace
+
+std::vector<SerialPortInfo> enumerate_serial_ports() {
+    std::vector<SerialPortInfo> ports;
+#ifdef _WIN32
+    const HDEVINFO devices = SetupDiGetClassDevsW(nullptr, L"Ports", nullptr,
+                                                  DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (devices == INVALID_HANDLE_VALUE) return ports;
+
+    for (DWORD index = 0;; ++index) {
+        SP_DEVINFO_DATA device_info{};
+        device_info.cbSize = sizeof(device_info);
+        if (!SetupDiEnumDeviceInfo(devices, index, &device_info)) break;
+
+        wchar_t friendly_name[512]{};
+        DWORD property_type = 0;
+        DWORD required = 0;
+        SetupDiGetDeviceRegistryPropertyW(devices, &device_info, SPDRP_FRIENDLYNAME,
+            &property_type, reinterpret_cast<PBYTE>(friendly_name), sizeof(friendly_name), &required);
+
+        HKEY key = SetupDiOpenDevRegKey(devices, &device_info, DICS_FLAG_GLOBAL, 0,
+                                        DIREG_DEV, KEY_QUERY_VALUE);
+        if (key == INVALID_HANDLE_VALUE) continue;
+        wchar_t port_name[64]{};
+        DWORD value_type = 0;
+        DWORD value_bytes = sizeof(port_name);
+        const LONG result = RegQueryValueExW(key, L"PortName", nullptr, &value_type,
+            reinterpret_cast<BYTE*>(port_name), &value_bytes);
+        RegCloseKey(key);
+        if (result != ERROR_SUCCESS || value_type != REG_SZ ||
+            wcsncmp(port_name, L"COM", 3) != 0) continue;
+        const wchar_t* digits = port_name + 3;
+        if (!*digits || !std::all_of(digits, port_name + wcslen(port_name),
+                [](wchar_t value) { return value >= L'0' && value <= L'9'; })) continue;
+
+        auto to_utf8 = [](const wchar_t* value) {
+            const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1,
+                                                    nullptr, 0, nullptr, nullptr);
+            if (length <= 1) return std::string{};
+            std::string result(static_cast<std::size_t>(length), '\0');
+            WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1,
+                                result.data(), length, nullptr, nullptr);
+            result.pop_back();
+            return result;
+        };
+        SerialPortInfo port{to_utf8(port_name), to_utf8(friendly_name)};
+        if (!port.device.empty()) ports.push_back(std::move(port));
+    }
+    SetupDiDestroyDeviceInfoList(devices);
+    std::sort(ports.begin(), ports.end(), [](const auto& left, const auto& right) {
+        return std::stoul(left.device.substr(3)) < std::stoul(right.device.substr(3));
+    });
+#else
+    namespace fs = std::filesystem;
+    std::error_code error;
+    const fs::path by_id("/dev/serial/by-id");
+    if (fs::exists(by_id, error) && !error) {
+        for (fs::directory_iterator it(by_id, error), end; !error && it != end; it.increment(error)) {
+            ports.push_back({it->path().u8string(), it->path().filename().u8string()});
+        }
+    }
+    error.clear();
+    const fs::path dev("/dev");
+    if (fs::exists(dev, error) && !error) {
+        for (fs::directory_iterator it(dev, error), end; !error && it != end; it.increment(error)) {
+            const auto name = it->path().filename().string();
+            const bool serial_name = name.rfind("ttyUSB", 0) == 0 || name.rfind("ttyACM", 0) == 0 ||
+                                     name.rfind("ttyS", 0) == 0 || name.rfind("ttyAMA", 0) == 0 ||
+                                     name.rfind("rfcomm", 0) == 0;
+            if (serial_name && fs::is_character_file(it->path(), error)) {
+                ports.push_back({it->path().u8string(), name});
+            }
+            error.clear();
+        }
+    }
+    std::sort(ports.begin(), ports.end(), [](const auto& left, const auto& right) {
+        return left.device < right.device;
+    });
+    ports.erase(std::unique(ports.begin(), ports.end(), [](const auto& left, const auto& right) {
+        return left.device == right.device;
+    }), ports.end());
+#endif
+    return ports;
+}
 
 SerialPort::SerialPort() : impl_(new Impl) {}
 SerialPort::~SerialPort() { close(); }

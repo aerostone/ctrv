@@ -25,7 +25,13 @@ ctest --test-dir build-cmake --output-on-failure
 
 ## 运行
 
-第一次直接启动 `ctrv` 时，程序会自动创建配置文件并打印下一步命令，然后正常退出。Linux 默认路径是 `~/.config/ctrv/ctrv.conf`，Windows 默认路径是 `%APPDATA%\\CTRV\\ctrv.conf`。串口端口因每台机器不同，首次启动不会猜测端口。
+第一次直接启动 `ctrv` 时，程序会自动创建配置文件、读取并显示当前发现的串口，然后正常退出。Windows 会列出 COM 号和设备名称，Linux 会列出 `/dev/tty*` 或 `/dev/serial/by-id` 设备。Linux 默认配置路径是 `~/.config/ctrv/ctrv.conf`，Windows 默认路径是 `%APPDATA%\\CTRV\\ctrv.conf`。
+
+随时查看当前串口列表：
+
+```sh
+./ctrv --list-ports
+```
 
 可以直接用命令设置并保存端口：
 
@@ -54,7 +60,7 @@ tray = true
 ./ctrv
 ```
 
-如果还没有保存配置，也可以直接运行 `./ctrv --port /dev/ttyUSB0` 临时指定端口；要保存端口请加 `--write-config`。Windows 将示例中的端口换成 `COM3` 等实际端口。
+如果还没有保存配置，也可以把 `--list-ports` 输出中的设备名传给 `./ctrv --port <设备名>` 临时指定端口；要保存端口请加 `--write-config`。Windows 直接使用程序列出的 `COM3` 等端口号。
 
 登录时自动启动可由程序安装启动项。下面的命令会保存端口并安装启动项：
 

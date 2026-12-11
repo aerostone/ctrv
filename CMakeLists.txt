@@ -25,7 +25,7 @@ add_executable(ctrv ${CTRV_SOURCES})
 target_include_directories(ctrv PRIVATE include)
 
 if(WIN32)
-    target_link_libraries(ctrv PRIVATE user32 shell32 advapi32)
+    target_link_libraries(ctrv PRIVATE user32 shell32 advapi32 setupapi)
 else()
     target_include_directories(ctrv PRIVATE ${X11_INCLUDE_DIR})
     target_link_libraries(ctrv PRIVATE ${X11_LIBRARIES} ${XFIXES_LIBRARY})

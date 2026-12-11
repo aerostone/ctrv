@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace ctrv {
 
@@ -17,6 +18,13 @@ struct SerialSettings {
     unsigned int baud_rate = 115200;
     FlowControl flow_control = FlowControl::None;
 };
+
+struct SerialPortInfo {
+    std::string device;
+    std::string description;
+};
+
+std::vector<SerialPortInfo> enumerate_serial_ports();
 
 class SerialPort {
 public:

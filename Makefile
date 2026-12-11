@@ -6,7 +6,7 @@ ifeq ($(OS),Windows_NT)
 PLATFORM_SOURCE := src/platform/windows/clipboard_win32.cpp
 PLATFORM_LIBS := -luser32 -lshell32
 RUNTIME_SOURCE := src/platform/windows/runtime_ui_win32.cpp
-RUNTIME_LIBS := -ladvapi32 -lshell32 -luser32
+RUNTIME_LIBS := -ladvapi32 -lshell32 -luser32 -lsetupapi
 else
 PLATFORM_SOURCE := src/platform/linux/clipboard_x11.cpp
 CPPFLAGS += $(shell pkg-config --cflags x11 xfixes)
