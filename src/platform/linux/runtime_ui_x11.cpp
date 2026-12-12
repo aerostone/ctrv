@@ -45,13 +45,21 @@ constexpr const char* kXftFontName = "Noto Sans CJK SC, Noto Sans CJK, "
 struct XftSymbols {
     void* handle = nullptr;
     void* render_handle = nullptr;  // libXrender: 必须在 Xft 之前显式初始化 RENDER 屏幕信息
-    void* (*font_open_name)(void*, const char*) = nullptr;
+    // 同一符号的两种 ABI 解读。标准 libXft 2.3.x: FontOpenName=(dpy,name) 2 参,
+    // DrawString32=(draw,fg,x,y,chars,n) 6 参 (font 存在 XftDraw 内)。
+    // 统信 UOS 的 libXft 导出非标准 ABI (实测 2.3.2 命名但签名不同):
+    // FontOpenName=(dpy,screen,name) 3 参, DrawString32=(draw,fg,font,x,y,chars,n,extra) 8 参。
+    // 哪个成立由子进程探测决定, 两种签名都解析到同一符号地址。
+    void* (*font_open_std)(void*, const char*) = nullptr;      // 2 参
+    void* (*font_open_uos)(void*, int, const char*) = nullptr;  // 3 参
     void (*font_close)(void*, void*) = nullptr;
     void* (*draw_create)(void*, unsigned long, void*, unsigned long) = nullptr;
     void (*draw_destroy)(void*) = nullptr;
     int (*color_alloc_name)(void*, void*, unsigned long, const char*, void*) = nullptr;
     void (*color_free)(void*, void*, unsigned long, void*) = nullptr;
-    void (*draw_string)(void*, const void*, int, int, const unsigned int*, int) = nullptr;
+    void (*draw_string_std)(void*, const void*, int, int, const unsigned int*, int) = nullptr;
+    void (*draw_string_uos)(void*, const void*, const void*, int, int,
+                             const unsigned int*, int, void*) = nullptr;
     int (*render_query_ext)(void*, int*, int*, int*) = nullptr;  // XRenderQueryExtension
     bool ready = false;
 
@@ -59,19 +67,21 @@ struct XftSymbols {
         handle = dlopen("libXft.so.2", RTLD_NOW | RTLD_GLOBAL);
         if (!handle) return;
         auto resolve = [](void* h, const char* name) { return dlsym(h, name); };
-        font_open_name = reinterpret_cast<decltype(font_open_name)>(resolve(handle, "XftFontOpenName"));
+        font_open_std = reinterpret_cast<decltype(font_open_std)>(resolve(handle, "XftFontOpenName"));
+        font_open_uos = reinterpret_cast<decltype(font_open_uos)>(resolve(handle, "XftFontOpenName"));
         font_close = reinterpret_cast<decltype(font_close)>(resolve(handle, "XftFontClose"));
         draw_create = reinterpret_cast<decltype(draw_create)>(resolve(handle, "XftDrawCreate"));
         draw_destroy = reinterpret_cast<decltype(draw_destroy)>(resolve(handle, "XftDrawDestroy"));
         color_alloc_name = reinterpret_cast<decltype(color_alloc_name)>(resolve(handle, "XftColorAllocName"));
         color_free = reinterpret_cast<decltype(color_free)>(resolve(handle, "XftColorFree"));
-        draw_string = reinterpret_cast<decltype(draw_string)>(resolve(handle, "XftDrawString32"));
+        draw_string_std = reinterpret_cast<decltype(draw_string_std)>(resolve(handle, "XftDrawString32"));
+        draw_string_uos = reinterpret_cast<decltype(draw_string_uos)>(resolve(handle, "XftDrawString32"));
         render_handle = dlopen("libXrender.so.1", RTLD_NOW | RTLD_GLOBAL);
         if (render_handle)
             render_query_ext = reinterpret_cast<decltype(render_query_ext)>(
                 dlsym(render_handle, "XRenderQueryExtension"));
-        ready = font_open_name && font_close && draw_create && draw_destroy &&
-                color_alloc_name && color_free && draw_string;
+        ready = font_open_std && font_open_uos && font_close && draw_create && draw_destroy &&
+                color_alloc_name && color_free && draw_string_std && draw_string_uos;
     }
     void unload() {
         if (handle) dlclose(handle);
@@ -83,60 +93,90 @@ struct XftSymbols {
 };
 
 // ---------------------------------------------------------------------------
-// Xft 可用性探测: 个别 X 服务 (无 RENDER / 扩展状态异常) 上, Xft 初始化路径
-// 会触发段错误 (XRenderQuerySubpixelOrder 解引用未初始化的屏幕列表, 甚至传入
-// NULL display)。主进程绝不能因此死掉: 在 fork 出的子进程里跑完整 Xft 初始化
-// + 试绘 —— 子进程崩了/失败, 主进程回落 core font (ASCII 可显示); 探测通过
-// 才在主进程正式初始化。子进程用独立 X 连接, alarm() 兜底防挂起。
+// Xft 可用性 + ABI 探测: 在 fork 出的子进程里跑完整 Xft 初始化 + 试绘。
+// 原因有二:
+//   1) 个别 X 服务 (无 RENDER / 扩展状态异常) 上 Xft 初始化会段错误,
+//      主进程绝不能因此死掉;
+//   2) 不同发行版的 libXft 导出 ABI 不同 (标准 2.3.x vs 统信 UOS 的非标准
+//      签名), 用错签名必然崩 —— 在子进程里两种签名各试一次, 哪个能真正
+//      画出像素 (XGetImage 数非黑点) 就用哪个; 子进程崩了不影响主进程。
+// 返回值: 0=不可用 (回落 core font), 1=标准 ABI, 2=UOS ABI。
+// 子进程用独立 X 连接, alarm() 兜底防挂起。
 // ---------------------------------------------------------------------------
-bool probe_xft_available(const XftSymbols& xft) {
-    pid_t pid = fork();
-    if (pid < 0) return true;  // 无法 fork: 按正常环境处理, 直接试
-    if (pid == 0) {
-        alarm(10);
-        int rc = 1;
-        Display* probe = XOpenDisplay(nullptr);
-        if (probe && xft.render_query_ext) {
-            int major = 0, evbase = 0, errbase = 0;
-            if (xft.render_query_ext(probe, &major, &evbase, &errbase)) {
-                const int screen = DefaultScreen(probe);
-                void* font = xft.font_open_name(probe, kXftFontName);
-                if (font) {
-                    void* visual = DefaultVisual(probe, screen);
-                    unsigned long colormap = DefaultColormap(probe, screen);
-                    unsigned char white_buf[64] = {};
-                    unsigned char gray_buf[64] = {};
-                    if (xft.color_alloc_name(probe, visual, colormap, "#FFFFFF",
-                                             static_cast<void*>(white_buf)) == 1 &&
-                        xft.color_alloc_name(probe, visual, colormap, "#A8B0BA",
-                                             static_cast<void*>(gray_buf)) == 1) {
-                        // 真正走一遍绘制路径 (含 CJK 码点), 而不只是资源分配
-                        Window win = XCreateSimpleWindow(probe, DefaultRootWindow(probe),
-                                                         -200, -200, 16, 16, 0, 0, 0);
-                        void* draw = xft.draw_create(probe, win, visual, colormap);
-                        const unsigned int test_32[] = {0x43, 0x8FDE};  // "C连"
-                        if (draw) {
-                            xft.draw_string(draw, static_cast<const void*>(white_buf), 1, 1,
-                                            test_32, 2);
-                            XFlush(probe);
-                            xft.draw_destroy(draw);
+int probe_xft_abi(const XftSymbols& xft) {
+    const int kTryAbis = 2;  // 0=标准, 1=UOS
+    int results[kTryAbis] = {0, 0};
+    for (int which = 0; which < kTryAbis; ++which) {
+        pid_t pid = fork();
+        if (pid < 0) return 1;  // 无法 fork: 按标准环境处理
+        if (pid == 0) {
+            alarm(10);
+            int rc = 1;
+            Display* probe = XOpenDisplay(nullptr);
+            if (probe && xft.render_query_ext) {
+                int major = 0, evbase = 0, errbase = 0;
+                if (xft.render_query_ext(probe, &major, &evbase, &errbase)) {
+                    const int screen = DefaultScreen(probe);
+                    void* font = which == 0
+                        ? xft.font_open_std(probe, kXftFontName)
+                        : xft.font_open_uos(probe, screen, kXftFontName);
+                    if (font) {
+                        void* visual = DefaultVisual(probe, screen);
+                        unsigned long colormap = DefaultColormap(probe, screen);
+                        unsigned char white_buf[64] = {};
+                        if (xft.color_alloc_name(probe, visual, colormap, "#FFFFFF",
+                                                 static_cast<void*>(white_buf)) == 1) {
+                            // 离屏 Pixmap 绘制 + 读像素: 窗口映射到屏外时服务器
+                            // 不保证渲染, XGetImage 会全是背景色; Pixmap 不受影响。
+                            Pixmap pm = XCreatePixmap(probe, DefaultRootWindow(probe), 48, 16,
+                                                      DefaultDepth(probe, screen));
+                            {   // Pixmap 未初始化是垃圾数据: 先清黑, 否则误判 ink
+                                GC pm_gc = XCreateGC(probe, pm, 0, nullptr);
+                                XFillRectangle(probe, pm, pm_gc, 0, 0, 48, 16);
+                                XFreeGC(probe, pm_gc);
+                            }
+                            void* draw = xft.draw_create(probe, pm, visual, colormap);
+                            const unsigned int test_32[] = {0x43, 0x8FDE};  // "C连"
+                            if (draw) {
+                                if (which == 0)
+                                    xft.draw_string_std(draw, static_cast<const void*>(white_buf),
+                                                        2, 2, test_32, 2);
+                                else
+                                    xft.draw_string_uos(draw, static_cast<const void*>(white_buf),
+                                                        font, 2, 2, test_32, 2, nullptr);
+                                XSync(probe, False);
+                                XImage* img = XGetImage(probe, pm, 0, 0, 48, 16,
+                                                        AllPlanes, ZPixmap);
+                                long ink = 0;
+                                if (img) {
+                                    for (int yy = 0; yy < 16; ++yy)
+                                        for (int xx = 0; xx < 48; ++xx)
+                                            if (XGetPixel(img, xx, yy) != 0) ++ink;
+                                    XDestroyImage(img);
+                                }
+                                rc = (ink > 10) ? 0 : 1;  // 真画出像素才算通过
+                                xft.draw_destroy(draw);
+                            }
+                            XFreePixmap(probe, pm);
+                            xft.color_free(probe, visual, colormap,
+                                           static_cast<void*>(white_buf));
+                            xft.font_close(probe, font);
                         }
-                        XDestroyWindow(probe, win);
-                        xft.color_free(probe, visual, colormap, static_cast<void*>(gray_buf));
-                        xft.color_free(probe, visual, colormap, static_cast<void*>(white_buf));
-                        xft.font_close(probe, font);
-                        rc = 0;
                     }
                 }
             }
+            if (probe) XCloseDisplay(probe);
+            _exit(rc);
         }
-        if (probe) XCloseDisplay(probe);
-        _exit(rc);
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0)
+            if (errno != EINTR) break;
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+            results[which] = 1;
     }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0)
-        if (errno != EINTR) return true;
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (results[1]) return 2;  // UOS ABI 优先 (本机实测环境)
+    if (results[0]) return 1;
+    return 0;
 }
 
 struct XftText {
@@ -144,19 +184,29 @@ struct XftText {
     void* font = nullptr;
     void* color_white = nullptr;  // 64 字节, 容纳 XftColor
     void* color_gray = nullptr;
+    bool uos_abi = false;  // 8 参 DrawString32 (font 单传) 且 y 语义略有偏移
     std::array<unsigned char, 64> white_storage{};
     std::array<unsigned char, 64> gray_storage{};
 
-    bool init(Display* display, int screen) {
+    // y 语义差异: 标准 ABI 的 y 是文本顶, UOS ABI 的 y 是基线 (实测 ascender
+    // ≈11px @14px 字号)。对齐两端的视觉位置: 菜单行高 26px, 文本约 14px,
+    // 顶部留白 6px → UOS 基线 = 行顶 + 6 + 11 = 行顶 + 17。
+    int y_offset() const { return uos_abi ? 10 : 0; }
+
+    // 注意: 探测由 create() 在父进程打开 X 连接之前完成 (传 abi 进来)。
+    bool init(Display* display, int screen, int abi) {
+        if (abi == 0) return false;
         xft.load();
         if (!xft.ready) return false;
-        if (!probe_xft_available(xft)) return false;
+        uos_abi = (abi == 2);
         // 主进程连接上显式初始化 RENDER 扩展。
         if (xft.render_query_ext) {
             int major = 0, evbase = 0, errbase = 0;
             if (!xft.render_query_ext(display, &major, &evbase, &errbase)) return false;
         }
-        font = xft.font_open_name(display, kXftFontName);
+        font = uos_abi
+            ? xft.font_open_uos(display, screen, kXftFontName)
+            : xft.font_open_std(display, kXftFontName);
         if (!font) return false;
         void* visual = DefaultVisual(display, screen);
         unsigned long colormap = DefaultColormap(display, screen);
@@ -201,8 +251,13 @@ struct XftText {
             else { utf32.push_back(cp); i += static_cast<std::size_t>(extra) + 1; }
         }
         if (utf32.empty()) return;
-        xft.draw_string(xft_draw, gray ? color_gray : color_white, x, y,
-                        utf32.data(), static_cast<int>(utf32.size()));
+        const void* fg = gray ? color_gray : color_white;
+        if (uos_abi)
+            xft.draw_string_uos(xft_draw, fg, font, x, y + y_offset(),
+                                utf32.data(), static_cast<int>(utf32.size()), nullptr);
+        else
+            xft.draw_string_std(xft_draw, fg, x, y,
+                                utf32.data(), static_cast<int>(utf32.size()));
     }
     void cleanup(Display* display, int screen) {
         if (!ready()) return;
@@ -258,6 +313,7 @@ struct TrayIcon::Impl {
     bool paused = false;
     bool autostart = false;
     XftText xft;
+    int xft_abi = 0;  // 0=不可用 1=标准 2=UOS — 在打开 X 连接前探测
     void* xft_draw_icon = nullptr;
     void* xft_draw_menu = nullptr;
 
@@ -290,6 +346,14 @@ std::uint64_t TrayIcon::icon_window() const {
 
 bool TrayIcon::create(const std::string& status, std::string& error) {
     if (impl_->display) return true;
+    // Xft ABI 探测必须在父进程持有 X 连接之前: fork 出的探测子进程若继承
+    // 一个已经交换过协议数据的 X 连接, Xlib 全局状态不一致, 子进程的
+    // XOpenDisplay 会失败或错乱, 导致 CJK 字体误判为不可用。
+    {
+        XftSymbols probe_syms;
+        probe_syms.load();
+        impl_->xft_abi = probe_syms.ready ? probe_xft_abi(probe_syms) : 0;
+    }
     impl_->display = XOpenDisplay(nullptr);
     if (!impl_->display) {
         error = "Cannot open X11 display for tray icon";
@@ -306,7 +370,7 @@ bool TrayIcon::create(const std::string& status, std::string& error) {
     impl_->font_set = XCreateFontSet(impl_->display, "-*-*-medium-r-normal--14-*-*-*-*-*-*-*",
         &missing, &missing_count, &default_string);
     if (missing) XFreeStringList(missing);
-    if (impl_->xft.init(impl_->display, impl_->screen)) {
+    if (impl_->xft.init(impl_->display, impl_->screen, impl_->xft_abi)) {
         impl_->xft_draw_icon = impl_->xft.xft.draw_create(
             impl_->display, impl_->window,
             DefaultVisual(impl_->display, impl_->screen),
@@ -477,7 +541,9 @@ UiAction TrayIcon::poll(const std::string& status, const std::string& detail,
 
 void TrayIcon::destroy() noexcept {
     if (!impl_ || !impl_->display) return;
-    if (impl_->menu) XDestroyWindow(impl_->display, impl_->menu);
+    // XftDraw 必须在宿主窗口销毁之前释放: 窗口销毁时服务器已释放其
+    // Picture, 之后再 XftDrawDestroy 会触发 RenderBadPicture (默认错误
+    // 处理程序直接 exit(1), 导致 CTRV 正常退出也返回非零码)。
     if (impl_->xft_draw_icon) {
         impl_->xft.xft.draw_destroy(impl_->xft_draw_icon);
         impl_->xft_draw_icon = nullptr;
@@ -486,6 +552,7 @@ void TrayIcon::destroy() noexcept {
         impl_->xft.xft.draw_destroy(impl_->xft_draw_menu);
         impl_->xft_draw_menu = nullptr;
     }
+    if (impl_->menu) XDestroyWindow(impl_->display, impl_->menu);
     impl_->xft.cleanup(impl_->display, impl_->screen);
     if (impl_->font_set) XFreeFontSet(impl_->display, impl_->font_set);
     if (impl_->gc) XFreeGC(impl_->display, impl_->gc);

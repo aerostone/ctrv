@@ -322,13 +322,17 @@ int main(int argc, char** argv) {
     ctrv::SerialPort serial;
     if (!serial.open(settings, error)) { report_error(error); return 1; }
     if (debug_enabled) debug_log.write("INFO", "serial port opened: " + settings.device);
-    ctrv::Clipboard clipboard;
-    if (!clipboard.open(error)) { report_error(error); return 1; }
-    if (debug_enabled) debug_log.write("INFO", "clipboard listener initialized");
+    // 注意: TrayIcon 必须在 Clipboard 之前创建。TrayIcon::create 的 Xft ABI
+    // 探测会在 fork 出的子进程里开自己的 X 连接; 若父进程已持有 Xlib 连接
+    // (剪贴板), fork 后子进程的 Xlib 状态被污染, 探测会误判失败导致 CJK
+    // 字体回退 (托盘中文变豆腐块)。
     ctrv::TrayIcon tray;
     if (config.tray && !tray.create("等待对端", error)) {
         report_error("tray unavailable: " + error);
     }
+    ctrv::Clipboard clipboard;
+    if (!clipboard.open(error)) { report_error(error); return 1; }
+    if (debug_enabled) debug_log.write("INFO", "clipboard listener initialized");
 
     ctrv::Frame identity;
     identity.type = ctrv::MessageType::Hello;
