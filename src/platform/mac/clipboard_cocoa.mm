@@ -18,7 +18,7 @@ struct Clipboard::Impl {
         ClipboardContent content;
         NSPasteboard* pasteboard = [NSPasteboard generalPasteboard];
         // 与 Linux/Windows 一致: 优先文件, 其次文本。
-        const NSArray<Class>* classes = @[[NSURL class]];
+        NSArray<Class>* classes = @[[NSURL class]];
         NSArray<id<NSPasteboardReading>>* objects =
             [pasteboard readObjectsForClasses:classes options:nil];
         if (objects.count > 0) {
