@@ -1,6 +1,6 @@
 # CTRV
 
-CTRV 是一个 Windows 与 Linux X11 之间的串口剪贴板桥接程序。两端通过串口交叉线连接；复制的文本或普通文件会同步到另一端的剪贴板。
+CTRV 是一个 Windows、Linux X11 与 macOS 之间的串口剪贴板桥接程序。两端通过串口交叉线连接；复制的文本或普通文件会同步到另一端的剪贴板。
 
 ## 当前状态
 
@@ -23,9 +23,20 @@ cmake --build build-cmake
 ctest --test-dir build-cmake --output-on-failure
 ```
 
+## 构建 macOS 版本
+
+需要 Xcode Command Line Tools（`xcode-select --install`）。Make 与 CMake 均可：
+
+```sh
+make          # 或 cmake -S . -B build -DBUILD_TESTING=ON && cmake --build build
+./build/ctrv --list-ports
+```
+
+macOS 托盘图标在菜单栏右侧；剪贴板通过 NSPasteboard 监听；登录自启动写入 `~/Library/LaunchAgents/com.aerostone.ctrv.plist`。串口设备枚举 `/dev/cu.*`（无载波等待，适合直连），`/dev/tty.*` 镜像设备自动去重。串口与 macOS 系统设置 → 隐私与安全性 → 需要用户授权（首次运行时系统会询问）。
+
 ## 运行
 
-第一次直接启动 `ctrv` 时，程序会自动创建配置文件、读取并显示当前发现的串口，然后正常退出。Windows 会列出 COM 号和设备名称，Linux 会列出 `/dev/tty*` 或 `/dev/serial/by-id` 设备。Linux 默认配置路径是 `~/.config/ctrv/ctrv.conf`，Windows 默认路径是 `%APPDATA%\\CTRV\\ctrv.conf`。
+第一次直接启动 `ctrv` 时，程序会自动创建配置文件、读取并显示当前发现的串口，然后正常退出。Windows 会列出 COM 号和设备名称，Linux 会列出 `/dev/tty*` 或 `/dev/serial/by-id` 设备，macOS 会列出 `/dev/cu.*` 设备（如 `/dev/cu.usbmodem*`、`/dev/cu.Bluetooth-*`）。Linux 默认配置路径是 `~/.config/ctrv/ctrv.conf`，Windows 默认路径是 `%APPDATA%\\CTRV\\ctrv.conf`，macOS 默认路径是 `~/.config/ctrv/ctrv.conf`。
 
 随时查看当前串口列表：
 
@@ -72,7 +83,7 @@ tray = true
 .\\ctrv.exe --port COM3 --install-autostart
 ```
 
-如果配置文件已填写端口，也可只运行 `ctrv --install-autostart`。移除启动项运行 `ctrv --remove-autostart`。Linux 使用 XDG 桌面自启动项；Windows 写入当前用户的 Run 注册表项。托盘菜单显示连接状态与心跳详情（灰字），并可暂停/恢复剪贴板同步、切换登录自启动、查看版本号或退出程序；Windows 左键点击托盘图标等同“暂停/恢复”。`--port`、`--baud`、`--flow`、`--cache` 可临时覆盖配置；添加 `--write-config` 可保存这些值。`--flow hardware` 启用 RTS/CTS。Linux 账户需有对应串口设备的读写权限。程序应运行在当前桌面用户会话。
+如果配置文件已填写端口，也可只运行 `ctrv --install-autostart`。移除启动项运行 `ctrv --remove-autostart`。Linux 使用 XDG 桌面自启动项；Windows 写入当前用户的 Run 注册表项；macOS 写入用户 LaunchAgent。托盘菜单显示连接状态与心跳详情（灰字），并可暂停/恢复剪贴板同步、切换登录自启动、查看版本号或退出程序；Windows 左键点击托盘图标等同“暂停/恢复”。`--port`、`--baud`、`--flow`、`--cache` 可临时覆盖配置；添加 `--write-config` 可保存这些值。`--flow hardware` 启用 RTS/CTS。Linux 账户需有对应串口设备的读写权限。程序应运行在当前桌面用户会话。
 
 排查问题时可以开启调试日志：
 
@@ -95,4 +106,4 @@ cmake --build build --config Release
 
 ## GitHub Actions 构建
 
-`.github/workflows/build-release.yml` 会在 `main` 推送、Pull Request 和手动触发时分别构建 Linux x64 与 Windows x64，并把 `.tar.gz` / `.zip` 和 SHA-256 文件上传为 Actions artifacts。推送 `v` 开头的版本标签（例如 `v0.1.0`）时，工作流会在双平台构建和测试成功后创建 GitHub Release 并附上两个安装包。
+`.github/workflows/build-release.yml` 会在 `main` 推送、Pull Request 和手动触发时分别构建 Linux x64、Windows x64 与 macOS universal（x86_64 + arm64 双架构），并把 `.tar.gz` / `.zip` 和 SHA-256 文件上传为 Actions artifacts。推送 `v` 开头的版本标签（例如 `v0.1.0`）时，工作流会在三平台构建和测试成功后创建 GitHub Release 并附上三个安装包。

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cwchar>
 #include <filesystem>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -143,6 +144,29 @@ std::vector<SerialPortInfo> enumerate_serial_ports() {
 #else
     namespace fs = std::filesystem;
     std::error_code error;
+#ifdef __APPLE__
+    // macOS: /dev/cu.* 是 "拨号" 设备 (连接时不等载波信号, 适合直连串口);
+    // /dev/tty.* 是同一设备的镜像 (连接时等载波)。按 cu.* 优先枚举,
+    // 没有对应 cu 条目的再用 tty.* 补全。
+    std::set<std::string> covered;
+    for (const char* prefix : {"cu.", "tty."}) {
+        const fs::path dev("/dev");
+        if (!fs::exists(dev, error) || error) break;
+        for (fs::directory_iterator it(dev, error), end; !error && it != end;
+             it.increment(error)) {
+            const std::string name = it->path().filename().string();
+            error.clear();
+            if (name.rfind(prefix, 0) != 0 || !fs::is_character_file(it->path(), error)) {
+                continue;
+            }
+            const std::string base = name.substr(std::strlen(prefix));
+            if (std::strcmp(prefix, "tty.") == 0 && covered.count(base)) continue;
+            covered.insert(base);
+            ports.push_back({it->path().u8string(), name});
+        }
+        error.clear();
+    }
+#else
     const fs::path by_id("/dev/serial/by-id");
     if (fs::exists(by_id, error) && !error) {
         for (fs::directory_iterator it(by_id, error), end; !error && it != end; it.increment(error)) {
@@ -163,6 +187,7 @@ std::vector<SerialPortInfo> enumerate_serial_ports() {
             error.clear();
         }
     }
+#endif
     std::sort(ports.begin(), ports.end(), [](const auto& left, const auto& right) {
         return left.device < right.device;
     });
