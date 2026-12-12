@@ -6,7 +6,11 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#ifdef __APPLE__
+#include <util.h>
+#else
 #include <pty.h>
+#endif
 #include <string>
 #include <unistd.h>
 

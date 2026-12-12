@@ -18,11 +18,13 @@ struct Clipboard::Impl {
         ClipboardContent content;
         NSPasteboard* pasteboard = [NSPasteboard generalPasteboard];
         // 与 Linux/Windows 一致: 优先文件, 其次文本。
-        NSArray<NSURL*>* urls = [pasteboard readObjectsForClasses:@[NSURL.class] options:nil];
-        if (urls.count > 0) {
+        NSArray<id<NSPasteboardReading>>* objects =
+            [pasteboard readObjectsForClasses:[NSSet setWithObject:[NSURL class]] options:nil];
+        if (objects.count > 0) {
             content.kind = ClipboardContent::Kind::Files;
-            for (NSURL* url in urls) {
-                const NSString* path = [url path];
+            for (id<NSPasteboardReading> obj in objects) {
+                if (![obj isKindOfClass:[NSURL class]]) continue;
+                const NSString* path = [(NSURL*)obj path];
                 if (path) content.files.emplace_back(std::string(path.UTF8String));
             }
             if (!content.files.empty()) return content;

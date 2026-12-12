@@ -8,6 +8,13 @@
 #include <sstream>
 #include <string>
 
+// NSMenuItem 点击回调。ObjC target-action 在菜单模态跟踪期间同步执行,
+// 这里只记录动作, 由 C++ 侧 poll() 取走 (与其他平台契约一致)。
+// 注意: @interface/@implementation 必须在全局作用域 (不能在 C++ 命名空间内)。
+@interface CtrvTrayDelegate : NSObject
+@property(nonatomic, assign) void* impl;
+@end
+
 namespace ctrv {
 
 namespace {
@@ -36,12 +43,6 @@ NSImage* make_icon_image(bool paused) {
     return image;
 }
 
-// NSMenuItem 点击回调。ObjC target-action 在菜单模态跟踪期间同步执行,
-// 这里只记录动作, 由 C++ 侧 poll() 取走 (与其他平台契约一致)。
-@interface CtrvTrayDelegate : NSObject
-@property(nonatomic, assign) void* impl;
-@end
-
 } // namespace
 
 struct TrayIcon::Impl {
@@ -57,23 +58,7 @@ struct TrayIcon::Impl {
     bool paused = false;
 };
 
-@implementation CtrvTrayDelegate
-- (void)pauseClicked: (id)sender {
-    (void)sender;
-    auto* self = static_cast<TrayIcon::Impl*>(_impl);
-    self->pending_action = UiAction::TogglePause;
-}
-- (void)autostartClicked: (id)sender {
-    (void)sender;
-    auto* self = static_cast<TrayIcon::Impl*>(_impl);
-    self->pending_action = UiAction::ToggleAutostart;
-}
-- (void)quitClicked: (id)sender {
-    (void)sender;
-    auto* self = static_cast<TrayIcon::Impl*>(_impl);
-    self->pending_action = UiAction::Quit;
-}
-@end
+
 
 TrayIcon::TrayIcon() : impl_(new Impl) {}
 
@@ -178,7 +163,7 @@ UiAction TrayIcon::poll(const std::string& status, const std::string& detail,
 void TrayIcon::destroy() noexcept {
     if (!impl_->status_item) return;
     @autoreleasepool {
-        [[NSStatusBar systemStatusBar] removeItem:impl_->status_item];
+        [[NSStatusBar systemStatusBar] removeStatusItem:impl_->status_item];
         impl_->status_item = nullptr;
         impl_->menu = nullptr;
         impl_->status_label = nullptr;
@@ -197,7 +182,7 @@ const char* kLaunchAgentLabel = "com.aerostone.ctrv";
 std::filesystem::path launch_agent_file() {
     const char* home = std::getenv("HOME");
     return std::filesystem::u8path(home ? home : ".") / "Library" / "LaunchAgents" /
-           (kLaunchAgentLabel + ".plist");
+           (std::string(kLaunchAgentLabel) + ".plist");
 }
 
 std::string plist_escape(const std::string& value) {
@@ -269,3 +254,21 @@ bool is_autostart_enabled(const std::string&, const std::string&) {
 }
 
 } // namespace ctrv
+
+@implementation CtrvTrayDelegate
+- (void)pauseClicked: (id)sender {
+    (void)sender;
+    auto* impl = static_cast<ctrv::TrayIcon::Impl*>(_impl);
+    impl->pending_action = ctrv::UiAction::TogglePause;
+}
+- (void)autostartClicked: (id)sender {
+    (void)sender;
+    auto* impl = static_cast<ctrv::TrayIcon::Impl*>(_impl);
+    impl->pending_action = ctrv::UiAction::ToggleAutostart;
+}
+- (void)quitClicked: (id)sender {
+    (void)sender;
+    auto* impl = static_cast<ctrv::TrayIcon::Impl*>(_impl);
+    impl->pending_action = ctrv::UiAction::Quit;
+}
+@end
