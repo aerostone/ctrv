@@ -1,6 +1,6 @@
 CXX ?= c++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Wpedantic
-CPPFLAGS += -Iinclude -DCTRV_VERSION=\"0.1.3\"
+CPPFLAGS += -Iinclude -DCTRV_VERSION=\"0.1.4\"
 
 ifeq ($(OS),Windows_NT)
 PLATFORM_SOURCE := src/platform/windows/clipboard_win32.cpp
