@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(ctrv VERSION 0.1.4 LANGUAGES CXX)
+project(ctrv VERSION 0.1.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -41,6 +41,13 @@ endif()
 
 add_executable(ctrv ${CTRV_SOURCES})
 target_include_directories(ctrv PRIVATE include)
+
+if(WIN32)
+    # 托盘应用: 用 GUI 子系统链接 (/SUBSYSTEM:WINDOWS), 双击或登录 Run 键
+    # 启动时不再弹出控制台窗口, 关窗也不会连带杀掉进程; 从终端里运行
+    # 时输出仍然显示在该终端。
+    set_target_properties(ctrv PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
 
 if(WIN32)
     target_sources(ctrv PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/ctrv.rc)
