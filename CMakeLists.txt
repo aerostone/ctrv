@@ -22,6 +22,9 @@ if(WIN32)
     if(CTRV_FILEVERSION MATCHES "^[0-9]+,[0-9]+,[0-9]+$")
         set(CTRV_FILEVERSION "${CTRV_FILEVERSION},0")
     endif()
+    # rc.in 的 StringFileInfo 引用 @CTRV_VERSION@; configure_file 只替换 CMake
+    # 变量, add_compile_definitions 不会产生 CMake 变量, 所以在这里显式定义。
+    set(CTRV_VERSION "${PROJECT_VERSION}")
     file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/resources/ctrv.ico" CTRV_ICO_PATH)
     configure_file(resources/ctrv.rc.in ${CMAKE_CURRENT_BINARY_DIR}/ctrv.rc @ONLY)
 elseif(APPLE)

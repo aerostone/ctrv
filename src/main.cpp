@@ -320,8 +320,13 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_signal);
 
     ctrv::SerialPort serial;
-    if (!serial.open(settings, error)) { report_error(error); return 1; }
-    if (debug_enabled) debug_log.write("INFO", "serial port opened: " + settings.device);
+    if (!serial.open(settings, error)) {
+        report_error(error);
+        if (debug_enabled) debug_log.write("WARN", "serial port not available yet: " + error +
+                                           "; keeping the app running and retrying in the background");
+    } else if (debug_enabled) {
+        debug_log.write("INFO", "serial port opened: " + settings.device);
+    }
     // 注意: TrayIcon 必须在 Clipboard 之前创建。TrayIcon::create 的 Xft ABI
     // 探测会在 fork 出的子进程里开自己的 X 连接; 若父进程已持有 Xlib 连接
     // (剪贴板), fork 后子进程的 Xlib 状态被污染, 探测会误判失败导致 CJK
@@ -356,13 +361,37 @@ int main(int argc, char** argv) {
     unsigned int ack_retries = 0;
     auto last_hello = std::chrono::steady_clock::time_point{};
     auto last_peer_frame_at = std::chrono::steady_clock::time_point{};
+    auto last_serial_retry = std::chrono::steady_clock::time_point{};
+    const auto serial_retry_interval = std::chrono::seconds(5);
+    auto reset_peer_state = [&]() {
+        peer_ready = false;
+        have_peer_id = false;
+        latest_remote_event = 0;
+        last_completed_remote_event = 0;
+        last_peer_frame_at = std::chrono::steady_clock::time_point{};
+        awaiting_ack.reset();
+        sender.cancel();
+        receiver.cancel();
+    };
+    // 串口不可用 (未接线登录、或设备刚断开) 时关闭句柄并清空在途状态, 由主循环
+    // 周期性重试打开; 进程保持驻留, 托盘继续显示 "串口已断开"。
+    auto drop_serial = [&]() {
+        serial.close();
+        reset_peer_state();
+    };
 
-    std::cout << "ctrv listening on " << settings.device << " at "
-              << settings.baud_rate << " baud; Ctrl+C to stop\n";
+    if (serial.is_open()) {
+        std::cout << "ctrv listening on " << settings.device << " at "
+                  << settings.baud_rate << " baud; Ctrl+C to stop\n";
+    } else {
+        std::cout << "ctrv waiting for " << settings.device << " at "
+                  << settings.baud_rate << " baud; retrying every 5 s\n";
+    }
     if (debug_enabled) debug_log.write("INFO", "clipboard bridge loop started");
 
     while (running) {
         error.clear();
+        const auto now = std::chrono::steady_clock::now();
         if (!paused) {
             clipboard.poll([&](const ctrv::ClipboardContent& content) {
                 pending_local = content;
@@ -379,11 +408,25 @@ int main(int argc, char** argv) {
             });
         }
 
+        // 串口不可用时每 5 秒重试打开, 不再退出进程, 托盘保持 "串口已断开"。
+        if (!serial.is_open() &&
+            (last_serial_retry.time_since_epoch().count() == 0 ||
+             now - last_serial_retry >= serial_retry_interval)) {
+            last_serial_retry = now;
+            if (serial.open(settings, error)) {
+                if (debug_enabled) debug_log.write("INFO", "serial port connected: " + settings.device);
+                reset_peer_state();
+            } else if (debug_enabled) {
+                debug_log.write("WARN", "serial port retry failed: " + error);
+            }
+        }
         std::array<std::uint8_t, 8192> input{};
-        const int count = serial.read(input.data(), input.size(), 10, error);
+        const int count = serial.is_open()
+                              ? serial.read(input.data(), input.size(), 10, error)
+                              : 0;
         if (count < 0) {
             report_error(error);
-            break;
+            drop_serial();
         }
         if (count > 0) {
             const auto frames = decoder.feed(input.data(), static_cast<std::size_t>(count));
@@ -507,20 +550,21 @@ int main(int argc, char** argv) {
             }
         }
 
-        const auto now = std::chrono::steady_clock::now();
         // 心跳: 每 2 秒发送 Hello, 对端会回 HelloAck; 无论是否已握手都持续发送,
         // 用于判断对端是否在线 (超过 10 秒无响应视为离线)。
-        if (last_hello.time_since_epoch().count() == 0 ||
-            now - last_hello >= std::chrono::seconds(2)) {
+        if (serial.is_open() &&
+            (last_hello.time_since_epoch().count() == 0 ||
+             now - last_hello >= std::chrono::seconds(2))) {
             if (!send_frame(serial, make_frame(identity, ctrv::MessageType::Hello), error)) {
                 report_error(error);
-                break;
+                drop_serial();
+            } else {
+                if (debug_enabled && !peer_ready) debug_log.write("DEBUG", "peer discovery hello sent");
+                last_hello = now;
             }
-            if (debug_enabled && !peer_ready) debug_log.write("DEBUG", "peer discovery hello sent");
-            last_hello = now;
         }
 
-        if (peer_ready && pending_local && !sender.active() && !awaiting_ack) {
+        if (serial.is_open() && peer_ready && pending_local && !sender.active() && !awaiting_ack) {
             auto content = std::move(*pending_local);
             pending_local.reset();
             const std::uint64_t event_id = next_event_id++;
@@ -542,7 +586,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (awaiting_ack && now - ack_sent_at >= std::chrono::milliseconds(700)) {
+        if (serial.is_open() && awaiting_ack && now - ack_sent_at >= std::chrono::milliseconds(700)) {
             if (ack_retries >= 5) {
                 report_error("file transfer acknowledgement timed out");
                 auto cancel = make_frame(identity, ctrv::MessageType::Cancel, awaiting_ack->event_id);
@@ -565,7 +609,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (peer_ready && sender.active() && !awaiting_ack) {
+        if (serial.is_open() && peer_ready && sender.active() && !awaiting_ack) {
             ctrv::Frame frame;
             bool finished = false;
             if (!sender.next_frame(frame, finished, error)) {
