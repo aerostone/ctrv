@@ -47,6 +47,12 @@ if(WIN32)
     # 启动时不再弹出控制台窗口, 关窗也不会连带杀掉进程; 从终端里运行
     # 时输出仍然显示在该终端。
     set_target_properties(ctrv PROPERTIES WIN32_EXECUTABLE TRUE)
+    if(MSVC)
+        # GUI 子系统的默认入口是 WinMainCRTStartup (需要 WinMain), 但本工程
+        # 只提供 main(); 显式指定 mainCRTStartup 入口, 否则链接报
+        # LNK2019 unresolved external WinMain。
+        target_link_options(ctrv PRIVATE /ENTRY:mainCRTStartup)
+    endif()
 endif()
 
 if(WIN32)
