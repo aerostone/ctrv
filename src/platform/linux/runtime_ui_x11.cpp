@@ -4,6 +4,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdlib>
@@ -24,6 +25,8 @@ namespace ctrv {
 namespace {
 
 constexpr int kIconSize = 22;
+constexpr int kWidgetWidth = 210;
+constexpr int kWidgetHeight = 44;
 constexpr int kMenuWidth = 280;
 constexpr int kMenuRow = 26;
 constexpr int kSeparator = 9;
@@ -342,6 +345,9 @@ struct TrayIcon::Impl {
     int menu_x = 0;
     int menu_y = 0;
     bool menu_open = false;
+    bool widget_mode = false;  // 无 XEMBED 托盘管理器时：桌面小窗而非托盘图标
+    bool no_owner_at_create = false;  // 仅此情况才允许"后来出现管理器"时切回托盘
+    unsigned int owner_checks = 0;
     std::string status;
     std::string detail;
     bool paused = false;
@@ -378,6 +384,33 @@ std::uint64_t TrayIcon::icon_window() const {
     return impl_->window;
 }
 
+namespace {
+// 把窗口变成桌面小窗：标题 + UTILITY + 置顶 + 跳过任务栏/切换器 + 所有桌面。
+// 无标题小窗口会被 kwin 丢弃，标题是映射的前提。
+void apply_widget_properties(Display* display, Window window) {
+    XStoreName(display, window, "CTRV");
+    const Atom net_name = XInternAtom(display, "_NET_WM_NAME", False);
+    const Atom utf8 = XInternAtom(display, "UTF8_STRING", False);
+    XChangeProperty(display, window, net_name, utf8, 8, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>("CTRV"), 4);
+    const Atom type_atom = XInternAtom(display, "_NET_WM_WINDOW_TYPE", False);
+    const Atom utility = XInternAtom(display, "_NET_WM_WINDOW_TYPE_UTILITY", False);
+    XChangeProperty(display, window, type_atom, XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>(&utility), 1);
+    const Atom state_atom = XInternAtom(display, "_NET_WM_STATE", False);
+    const Atom above = XInternAtom(display, "_NET_WM_STATE_ABOVE", False);
+    const Atom skip_taskbar = XInternAtom(display, "_NET_WM_STATE_SKIP_TASKBAR", False);
+    const Atom skip_pager = XInternAtom(display, "_NET_WM_STATE_SKIP_PAGER", False);
+    Atom states[] = {above, skip_taskbar, skip_pager};
+    XChangeProperty(display, window, state_atom, XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>(states), 3);
+    const Atom desktop_atom = XInternAtom(display, "_NET_WM_DESKTOP", False);
+    const unsigned long all_desktops = 0xFFFFFFFFUL;
+    XChangeProperty(display, window, desktop_atom, XA_CARDINAL, 32,
+                    PropModeReplace, reinterpret_cast<const unsigned char*>(&all_desktops), 1);
+}
+} // namespace
+
 bool TrayIcon::create(const std::string& status, std::string& error) {
     if (impl_->display) return true;
     // Xft ABI 探测必须在父进程持有 X 连接之前: fork 出的探测子进程若继承
@@ -394,10 +427,30 @@ bool TrayIcon::create(const std::string& status, std::string& error) {
         return false;
     }
     impl_->screen = DefaultScreen(impl_->display);
+    impl_->tray_selection = XInternAtom(impl_->display,
+        ("_NET_SYSTEM_TRAY_S" + std::to_string(impl_->screen)).c_str(), False);
+    impl_->tray_opcode = XInternAtom(impl_->display, "_NET_SYSTEM_TRAY_OPCODE", False);
+    impl_->xembed_info = XInternAtom(impl_->display, "_XEMBED_INFO", False);
+    impl_->tray_owner = XGetSelectionOwner(impl_->display, impl_->tray_selection);
+    // 无 XEMBED 托盘管理器时（如 UOS 的 dde-dock 只认 D-Bus
+    // StatusNotifierItem），22x22 无标题窗口会被 kwin 永久丢弃、永不映射。
+    // 改用带标题的 UTILITY 小窗：桌面上可见、置顶、左键暂停、右键菜单。
+    impl_->widget_mode = (impl_->tray_owner == None);
+    impl_->no_owner_at_create = impl_->widget_mode;
+    const int win_w = impl_->widget_mode ? kWidgetWidth : kIconSize;
+    const int win_h = impl_->widget_mode ? kWidgetHeight : kIconSize;
+    int win_x = 0, win_y = 0;
+    if (impl_->widget_mode) {
+        const int screen_w = DisplayWidth(impl_->display, impl_->screen);
+        const int screen_h = DisplayHeight(impl_->display, impl_->screen);
+        win_x = std::max(0, screen_w - kWidgetWidth - 8);
+        win_y = std::max(0, screen_h - kWidgetHeight - 8);
+    }
     impl_->window = XCreateSimpleWindow(impl_->display, RootWindow(impl_->display, impl_->screen),
-                                        0, 0, kIconSize, kIconSize, 0, 0, 0);
+                                        win_x, win_y, win_w, win_h, 0, 0, 0);
     XSelectInput(impl_->display, impl_->window, ExposureMask | ButtonPressMask | StructureNotifyMask);
     impl_->gc = XCreateGC(impl_->display, impl_->window, 0, nullptr);
+    if (impl_->widget_mode) apply_widget_properties(impl_->display, impl_->window);
     char** missing = nullptr;
     int missing_count = 0;
     char* default_string = nullptr;
@@ -410,11 +463,6 @@ bool TrayIcon::create(const std::string& status, std::string& error) {
             DefaultVisual(impl_->display, impl_->screen),
             DefaultColormap(impl_->display, impl_->screen));
     }
-    impl_->tray_selection = XInternAtom(impl_->display,
-        ("_NET_SYSTEM_TRAY_S" + std::to_string(impl_->screen)).c_str(), False);
-    impl_->tray_opcode = XInternAtom(impl_->display, "_NET_SYSTEM_TRAY_OPCODE", False);
-    impl_->xembed_info = XInternAtom(impl_->display, "_XEMBED_INFO", False);
-    impl_->tray_owner = XGetSelectionOwner(impl_->display, impl_->tray_selection);
     if (impl_->tray_owner != None) {
         // _XEMBED_INFO = {version, flags}; version 必须是 1
         unsigned long info[] = {1, 0};
@@ -430,7 +478,7 @@ bool TrayIcon::create(const std::string& status, std::string& error) {
         dock.xclient.data.l[2] = static_cast<long>(impl_->window);
         XSendEvent(impl_->display, impl_->tray_owner, False, NoEventMask, &dock);
     } else {
-        // A tray manager may start after the application. The icon remains available as a small window.
+        // 小窗模式：映射并置顶（kwin 异步收养，poll() 里会反复确保映射）。
         XMapRaised(impl_->display, impl_->window);
     }
     impl_->status = status;
@@ -440,13 +488,31 @@ bool TrayIcon::create(const std::string& status, std::string& error) {
 
 void draw_icon(Display* display, Window window, GC gc, bool paused,
                const XftText* xft, void* xft_draw) {
+    XWindowAttributes attrs{};
+    const int side = XGetWindowAttributes(display, window, &attrs)
+        ? std::min(attrs.width, attrs.height) : kIconSize;
+    if (side > 0) {
+        XSetForeground(display, gc, kDark);
+        XFillRectangle(display, window, gc, 0, 0, attrs.width, attrs.height);
+    }
+    const int circle = std::max(4, side - 4);
     XSetForeground(display, gc, paused ? 0x888888 : kBlue);
-    XFillArc(display, window, gc, 1, 1, kIconSize - 2, kIconSize - 2, 0, 360 * 64);
+    XFillArc(display, window, gc, 2, 2, circle, circle, 0, 360 * 64);
     if (xft && xft->ready() && xft_draw) {
-        xft->draw_string(xft_draw, "CV", 3, 4, false);
+        xft->draw_string(xft_draw, "CV", 5, circle / 2 - 6, false);
     } else {
         XSetForeground(display, gc, kWhite);
-        XDrawString(display, window, gc, 4, 15, "CV", 2);
+        XDrawString(display, window, gc, 7, circle / 2 + 5, "CV", 2);
+    }
+}
+
+void draw_widget(TrayIcon::Impl* self) {
+    if (!self->widget_mode) return;
+    Display* display = self->display;
+    draw_icon(display, self->window, self->gc, self->paused, &self->xft, self->xft_draw_icon);
+    const std::string text = self->paused ? "已暂停" : ("CTRV · " + self->status);
+    if (self->xft.ready() && self->xft_draw_icon) {
+        self->xft.draw_string(self->xft_draw_icon, text, 48, 15, true);
     }
 }
 
@@ -507,7 +573,8 @@ UiAction TrayIcon::poll(const std::string& status, const std::string& detail,
         XEvent event{};
         XNextEvent(impl_->display, &event);
         if (event.type == Expose && event.xexpose.window == impl_->window) {
-            draw_icon(impl_->display, impl_->window, impl_->gc, paused,
+            if (impl_->widget_mode) draw_widget(impl_);
+            else draw_icon(impl_->display, impl_->window, impl_->gc, paused,
                       &impl_->xft, impl_->xft_draw_icon);
         } else if (event.type == ButtonPress && event.xbutton.window == impl_->window) {
             if (event.xbutton.button == Button1) {
@@ -567,8 +634,105 @@ UiAction TrayIcon::poll(const std::string& status, const std::string& detail,
             impl_->menu_open = false;
         }
     }
-    draw_icon(impl_->display, impl_->window, impl_->gc, paused,
-              &impl_->xft, impl_->xft_draw_icon);
+    if (impl_->widget_mode) {
+        // kwin 异步收养小窗且会按自己的 placement 把它放到中央：
+        // 若还没映射（或被收起）重新映射；若位置被挪走，挪回右下角。
+        XWindowAttributes attrs{};
+        if (!XGetWindowAttributes(impl_->display, impl_->window, &attrs) ||
+            attrs.map_state != IsViewable) {
+            XMapRaised(impl_->display, impl_->window);
+        } else {
+            const int target_x = std::max(0, DisplayWidth(impl_->display, impl_->screen) - kWidgetWidth - 8);
+            const int target_y = std::max(0, DisplayHeight(impl_->display, impl_->screen) - kWidgetHeight - 8);
+            if (attrs.x != target_x || attrs.y != target_y) {
+                // kwin 按框架（标题栏）定位：XMoveWindow 的 y 是框架顶，
+                // 客户端实际落点要再加 _NET_FRAME_EXTENTS 的 top 偏移。
+                int frame_top = 0;
+                Window root = 0, parent = 0;
+                Window* children = nullptr;
+                unsigned int nchildren = 0;
+                if (XQueryTree(impl_->display, impl_->window, &root, &parent, &children, &nchildren)) {
+                    if (children) XFree(children);
+                    if (parent != 0 && parent != RootWindow(impl_->display, impl_->screen)) {
+                        const Atom ext_atom = XInternAtom(impl_->display, "_NET_FRAME_EXTENTS", False);
+                        Atom actual = None;
+                        int format = 0;
+                        unsigned long n = 0, bytes_left = 0;
+                        unsigned long* data = nullptr;
+                        if (XGetWindowProperty(impl_->display, impl_->window, ext_atom, 0, 4, False,
+                                               XA_CARDINAL, &actual, &format, &n, &bytes_left,
+                                               reinterpret_cast<unsigned char**>(&data)) == Success &&
+                            data && n >= 4) frame_top = static_cast<int>(data[2]);
+                        if (data) XFree(data);
+                    }
+                }
+                XMoveWindow(impl_->display, impl_->window, target_x, target_y - frame_top);
+            }
+        }
+        draw_widget(impl_);
+        // 托盘管理器可能后启动：每 ~2 秒（主循环约每 10ms 一轮）探一次，
+        // 出现后把小窗交给它、缩回 22x22 托盘图标。
+        if (impl_->no_owner_at_create && ++impl_->owner_checks % 200 == 0) {
+            const Window owner = XGetSelectionOwner(impl_->display, impl_->tray_selection);
+            if (owner != None) {
+                impl_->tray_owner = owner;
+                impl_->widget_mode = false;
+                XMoveResizeWindow(impl_->display, impl_->window, 0, 0, kIconSize, kIconSize);
+                unsigned long info[] = {1, 0};
+                XChangeProperty(impl_->display, impl_->window, impl_->xembed_info,
+                                impl_->xembed_info, 32, PropModeReplace,
+                                reinterpret_cast<unsigned char*>(info), 2);
+                XEvent dock{};
+                dock.xclient.type = ClientMessage;
+                dock.xclient.window = owner;
+                dock.xclient.message_type = impl_->tray_opcode;
+                dock.xclient.format = 32;
+                dock.xclient.data.l[0] = CurrentTime;
+                dock.xclient.data.l[1] = 0;
+                dock.xclient.data.l[2] = static_cast<long>(impl_->window);
+                XSendEvent(impl_->display, owner, False, NoEventMask, &dock);
+                XUnmapWindow(impl_->display, impl_->window);
+            }
+        }
+    } else {
+        draw_icon(impl_->display, impl_->window, impl_->gc, paused,
+                  &impl_->xft, impl_->xft_draw_icon);
+        // 收养看门狗：管理器（如 dde-dock）拥有 selection 却不收养窗口时，
+        // 1 秒后重发 opcode 并映射；2 秒仍是 root 的未映射子窗口就转小窗。
+        Window root = 0, parent = 0;
+        Window* children = nullptr;
+        unsigned int nchildren = 0;
+        XQueryTree(impl_->display, impl_->window, &root, &parent, &children, &nchildren);
+        if (children) XFree(children);
+        XWindowAttributes attrs{};
+        const bool adopted = parent != RootWindow(impl_->display, impl_->screen) &&
+                             XGetWindowAttributes(impl_->display, impl_->window, &attrs) &&
+                             attrs.map_state == IsViewable;
+        if (!adopted && ++impl_->owner_checks == 100) {
+            XEvent dock{};
+            dock.xclient.type = ClientMessage;
+            dock.xclient.window = impl_->tray_owner;
+            dock.xclient.message_type = impl_->tray_opcode;
+            dock.xclient.format = 32;
+            dock.xclient.data.l[0] = CurrentTime;
+            dock.xclient.data.l[1] = 0;
+            dock.xclient.data.l[2] = static_cast<long>(impl_->window);
+            XSendEvent(impl_->display, impl_->tray_owner, False, NoEventMask, &dock);
+            // 不 XMapWindow：会让 kwin 把它当普通应用窗收养并放大到 418x166。
+        } else if (!adopted && impl_->owner_checks >= 200) {
+            impl_->widget_mode = true;
+            impl_->owner_checks = 0;
+            const int screen_w = DisplayWidth(impl_->display, impl_->screen);
+            const int screen_h = DisplayHeight(impl_->display, impl_->screen);
+            XMoveResizeWindow(impl_->display, impl_->window,
+                              std::max(0, screen_w - kWidgetWidth - 8),
+                              std::max(0, screen_h - kWidgetHeight - 8),
+                              kWidgetWidth, kWidgetHeight);
+            apply_widget_properties(impl_->display, impl_->window);
+            XMapRaised(impl_->display, impl_->window);
+            draw_widget(impl_);
+        }
+    }
     XFlush(impl_->display);
     return action;
 }
