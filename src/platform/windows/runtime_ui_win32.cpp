@@ -220,6 +220,8 @@ bool set_autostart(bool enabled, const std::string& executable,
     return true;
 }
 
+bool install_desktop_entry(const std::string&, const std::string&, std::string&) { return true; }
+
 bool is_autostart_enabled(const std::string&, const std::string&) {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;

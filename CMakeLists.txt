@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(ctrv VERSION 0.1.5 LANGUAGES CXX)
+project(ctrv VERSION 0.1.6 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,6 +9,7 @@ add_compile_definitions(CTRV_VERSION="${PROJECT_VERSION}")
 
 set(CTRV_SOURCES
     src/main.cpp
+    src/daemon.cpp
     src/debug_log.cpp
     src/config.cpp
     src/protocol.cpp
@@ -94,6 +95,14 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME file_transfer_test COMMAND file_transfer_test)
     if(NOT WIN32)
+        add_executable(daemon_test src/daemon.cpp tests/daemon_test.cpp)
+        target_include_directories(daemon_test PRIVATE include)
+        add_test(NAME daemon_test COMMAND daemon_test)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+            target_link_libraries(daemon_test PRIVATE stdc++fs)
+        endif()
+        set_tests_properties(daemon_test PROPERTIES TIMEOUT 60)
+
         add_executable(serial_port_test src/serial_port.cpp tests/serial_port_test.cpp)
         target_include_directories(serial_port_test PRIVATE include)
         target_link_libraries(serial_port_test PRIVATE util)

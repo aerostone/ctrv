@@ -28,6 +28,10 @@ private:
 
 bool set_autostart(bool enabled, const std::string& executable,
                    const std::string& config_path, std::string& error);
+// 安装可从桌面启动器打开的应用入口（~/.local/share/applications/ctrv.desktop）；
+// Windows/macOS 为无操作。
+bool install_desktop_entry(const std::string& executable,
+                           const std::string& config_path, std::string& error);
 bool is_autostart_enabled(const std::string& executable,
                           const std::string& config_path);
 

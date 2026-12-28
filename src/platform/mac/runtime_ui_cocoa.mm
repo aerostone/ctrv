@@ -249,6 +249,8 @@ bool set_autostart(bool enabled, const std::string& executable,
     return true;
 }
 
+bool install_desktop_entry(const std::string&, const std::string&, std::string&) { return true; }
+
 bool is_autostart_enabled(const std::string&, const std::string&) {
     return std::filesystem::exists(launch_agent_file());
 }

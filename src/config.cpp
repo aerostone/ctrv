@@ -146,6 +146,8 @@ bool load_config(const std::string& path, AppConfig& config, bool& found, std::s
             if (!parse_bool(value, config.autostart)) { error = "Invalid autostart boolean"; return false; }
         } else if (key == "tray") {
             if (!parse_bool(value, config.tray)) { error = "Invalid tray boolean"; return false; }
+        } else if (key == "daemon") {
+            if (!parse_bool(value, config.daemon)) { error = "Invalid daemon boolean"; return false; }
         } else {
             error = "Unknown config key: " + key;
             return false;
@@ -173,7 +175,8 @@ bool save_config(const std::string& path, const AppConfig& config, std::string& 
                << "flow = " << (config.serial.flow_control == FlowControl::Hardware ? "hardware" : "none") << "\n"
                << "cache_dir = " << quote(config.cache_dir) << "\n"
                << "autostart = " << (config.autostart ? "true" : "false") << "\n"
-               << "tray = " << (config.tray ? "true" : "false") << "\n";
+               << "tray = " << (config.tray ? "true" : "false") << "\n"
+               << "daemon = " << (config.daemon ? "true" : "false") << "\n";
         output.flush();
         if (!output) { error = "Failed while writing config file: " + path; return false; }
     }

@@ -23,6 +23,24 @@ cmake --build build-cmake
 ctest --test-dir build-cmake --output-on-failure
 ```
 
+### Linux 桌面小工具（守护进程）
+
+Linux 端默认像 Windows 一样是桌面小工具，不是终端程序：启动后双 fork 脱离终端成为守护进程，父进程立即返回，关掉终端不会杀死它；单实例锁保证重复启动不会开两个。托盘图标在桌面面板中，菜单可暂停/恢复、切换自启动或退出。
+
+```sh
+# 配好 port 后，一键安装（装到 ~/.local/bin、启动器入口、图标、登录自启动并启动）
+./install-linux.sh
+
+# 或手动：
+./build/ctrv --port /dev/ttyS0 --install-autostart  # 写自启动项 + 启动器入口
+DISPLAY=:0 ./build/ctrv                            # 守护进程启动，立即返回
+./build/ctrv --status                              # 查看是否在运行
+./build/ctrv --quit                                # 停止守护进程
+DISPLAY=:0 ./build/ctrv --foreground               # 留在终端调试，Ctrl+C 退出
+```
+
+`--install-autostart` 会写 `~/.config/autostart/ctrv.desktop`（`NoDisplay=true`、`Terminal=false`）和启动器入口 `~/.local/share/applications/ctrv.desktop`（带 `Icon=ctrv`，图标装在 `~/.local/share/icons/hicolor/scalable/apps/ctrv.svg`）。配置里 `daemon = false` 或 `--foreground` 可改为前台运行。
+
 ## 构建 macOS 版本
 
 需要 Xcode Command Line Tools（`xcode-select --install`）。Make 与 CMake 均可：
@@ -63,6 +81,7 @@ flow = none
 cache_dir = "/home/user/.cache/ctrv/received"
 autostart = false
 tray = true
+daemon = true
 ```
 
 在两台机器上分别设置自己的串口端口，然后启动程序。以下 `./ctrv` 指解压后的发布包；如果是源码构建，请使用 `./build/ctrv`：

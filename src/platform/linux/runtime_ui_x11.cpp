@@ -291,6 +291,40 @@ std::string startup_file() {
     return std::string(home ? home : ".") + "/.config/autostart/ctrv.desktop";
 }
 
+std::string application_file() {
+    const char* data = std::getenv("XDG_DATA_HOME");
+    if (data && *data) return std::string(data) + "/applications/ctrv.desktop";
+    const char* home = std::getenv("HOME");
+    return std::string(home ? home : ".") + "/.local/share/applications/ctrv.desktop";
+}
+
+// autostart=true 时 NoDisplay=true（只在登录时静默拉起，不进启动器）；
+// 应用入口 NoDisplay=false，带图标，可从桌面启动器/程序菜单打开。
+bool write_desktop_entry(const std::string& path, const std::string& executable,
+                         const std::string& config_path, bool autostart, std::string& error) {
+    const auto file = std::filesystem::u8path(path);
+    std::error_code ec;
+    if (!file.parent_path().empty()) std::filesystem::create_directories(file.parent_path(), ec);
+    if (ec) { error = "Cannot create desktop entry directory: " + ec.message(); return false; }
+    std::ofstream output(file, std::ios::trunc);
+    if (!output) { error = "Cannot create desktop entry: " + path; return false; }
+    output << "[Desktop Entry]\n"
+           << "Type=Application\n"
+           << "Name=CTRV\n"
+           << "Comment=Serial clipboard bridge\n"
+           << "Exec=" << desktop_escape(executable) << " --config " << desktop_escape(config_path) << "\n"
+           << "Terminal=false\n"
+           << "Icon=ctrv\n"
+           << "NoDisplay=" << (autostart ? "true" : "false") << "\n"
+           << "StartupWMClass=ctrv\n"
+           << "X-Deepin-AppID=ctrv\n"
+           << "Categories=Utility;\n";
+    if (autostart) output << "X-GNOME-Autostart-enabled=true\n";
+    output.flush();
+    if (!output) { error = "Failed while writing desktop entry: " + path; return false; }
+    return true;
+}
+
 } // namespace
 
 // 菜单行: 0=状态, 1=详情, 2=暂停, 3=自启动, 4=退出, 5=版本
@@ -564,26 +598,20 @@ void TrayIcon::destroy() noexcept {
 
 bool set_autostart(bool enabled, const std::string& executable,
                    const std::string& config_path, std::string& error) {
-    const auto file = std::filesystem::u8path(startup_file());
     std::error_code ec;
     if (!enabled) {
-        std::filesystem::remove(file, ec);
+        // 只移除登录自启动；启动器里的应用入口保留，方便手动打开。
+        std::filesystem::remove(std::filesystem::u8path(startup_file()), ec);
         if (ec) { error = "Cannot remove autostart entry: " + ec.message(); return false; }
         return true;
     }
-    std::filesystem::create_directories(file.parent_path(), ec);
-    if (ec) { error = "Cannot create autostart directory: " + ec.message(); return false; }
-    std::ofstream output(file, std::ios::trunc);
-    if (!output) { error = "Cannot create autostart desktop entry"; return false; }
-    output << "[Desktop Entry]\n"
-           << "Type=Application\n"
-           << "Name=CTRV\n"
-           << "Comment=Serial clipboard bridge\n"
-           << "Exec=" << desktop_escape(executable) << " --config " << desktop_escape(config_path) << "\n"
-           << "Terminal=false\n"
-           << "X-GNOME-Autostart-enabled=true\n";
-    if (!output) { error = "Failed while writing autostart desktop entry"; return false; }
-    return true;
+    if (!write_desktop_entry(startup_file(), executable, config_path, true, error)) return false;
+    return install_desktop_entry(executable, config_path, error);
+}
+
+bool install_desktop_entry(const std::string& executable,
+                           const std::string& config_path, std::string& error) {
+    return write_desktop_entry(application_file(), executable, config_path, false, error);
 }
 
 bool is_autostart_enabled(const std::string&, const std::string&) {

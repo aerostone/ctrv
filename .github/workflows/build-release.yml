@@ -39,7 +39,9 @@ jobs:
         run: |
           mkdir -p dist/ctrv-linux-x64
           cp build-linux-release/ctrv dist/ctrv-linux-x64/
-          cp README.md dist/ctrv-linux-x64/
+          cp README.md install-linux.sh dist/ctrv-linux-x64/
+          mkdir -p dist/ctrv-linux-x64/resources
+          cp resources/ctrv.svg dist/ctrv-linux-x64/resources/
           tar -C dist -czf dist/ctrv-linux-x64.tar.gz ctrv-linux-x64
           cd dist
           sha256sum ctrv-linux-x64.tar.gz > ctrv-linux-x64.tar.gz.sha256

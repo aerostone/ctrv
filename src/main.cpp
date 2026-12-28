@@ -1,5 +1,6 @@
 #include "ctrv/clipboard.hpp"
 #include "ctrv/config.hpp"
+#include "ctrv/daemon.hpp"
 #include "ctrv/debug_log.hpp"
 #include "ctrv/file_transfer.hpp"
 #include "ctrv/protocol.hpp"
@@ -37,6 +38,7 @@ void handle_signal(int) { running = 0; }
 void print_usage() {
     std::cout << "Usage: ctrv [--config <file>] [--port <COMx|/dev/tty*>] [--baud <rate>]\n"
                  "       [--flow none|hardware] [--cache <path>] [--no-tray]\n"
+                 "       [--daemon | --foreground] [--quit | --status]\n"
                  "       ctrv --install-autostart | --remove-autostart\n"
                  "       ctrv --write-config | --list-ports | --help\n"
                  "       ctrv --debug [--log <file>]\n"
@@ -45,6 +47,7 @@ void print_usage() {
                  "保存串口: ctrv --port <COMx|/dev/tty*> --write-config\n"
                  "安装登录启动: ctrv --install-autostart [--port <device>]\n"
                  "移除登录启动: ctrv --remove-autostart\n"
+                 "Linux 默认守护进程运行（关终端不退出）: ctrv [--foreground] [--quit] [--status]\n"
                  "调试日志: ctrv --debug [--log <file>]\n";
 }
 
@@ -176,6 +179,9 @@ int main(int argc, char** argv) {
     std::string config_path = ctrv::default_config_path();
     bool list_ports = false;
     bool debug_enabled = false;
+    bool foreground = false;
+    bool quit_daemon = false;
+    bool show_status = false;
     std::string log_path;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h") {
@@ -193,7 +199,35 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { print_usage(); return 2; }
             debug_enabled = true;
             log_path = argv[++i];
+        } else if (std::string(argv[i]) == "--foreground" || std::string(argv[i]) == "--no-daemon") {
+            foreground = true;
+        } else if (std::string(argv[i]) == "--daemon") {
+            foreground = false;
+        } else if (std::string(argv[i]) == "--quit" || std::string(argv[i]) == "--stop") {
+            quit_daemon = true;
+        } else if (std::string(argv[i]) == "--status") {
+            show_status = true;
         }
+    }
+    if (quit_daemon) {
+        std::string err;
+        pid_t pid = 0;
+        if (!ctrv::is_daemon_running(ctrv::default_pid_file(), pid)) {
+            std::cout << "ctrv is not running\n";
+            return 0;
+        }
+        if (!ctrv::stop_daemon(ctrv::default_pid_file(), err)) { report_error(err); return 1; }
+        std::cout << "ctrv stopped (pid " << pid << ")\n";
+        return 0;
+    }
+    if (show_status) {
+        pid_t pid = 0;
+        if (ctrv::is_daemon_running(ctrv::default_pid_file(), pid)) {
+            std::cout << "ctrv is running (pid " << pid << ")\n";
+            return 0;
+        }
+        std::cout << "ctrv is not running\n";
+        return 0;
     }
     if (list_ports) {
         print_serial_ports();
@@ -238,7 +272,10 @@ int main(int argc, char** argv) {
         if (argument == "--config") { ++i; continue; }
         if (argument == "--debug") continue;
         if (argument == "--log") { ++i; continue; }
-        if (argument == "--list-ports") continue;
+        if (argument == "--list-ports" || argument == "--quit" || argument == "--stop" ||
+            argument == "--status") continue;
+        if (argument == "--foreground" || argument == "--no-daemon") { foreground = true; continue; }
+        if (argument == "--daemon") { config.daemon = true; foreground = false; continue; }
         if ((argument == "--port" || argument == "--baud" || argument == "--flow" ||
              argument == "--cache") && i + 1 >= argc) {
             print_usage();
@@ -316,8 +353,54 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+#if defined(__linux__)
+    // Linux 桌面小工具：默认守护进程。父进程 fork 后立即返回 0，
+    // 子进程脱离终端（setsid + /dev/null），关终端不再杀死它。
+    // --foreground / daemon=false 时留在终端，Ctrl+C 退出。
+    int single_instance_fd = -1;
+    if (!foreground && config.daemon) {
+        pid_t child = 0;
+        if (!ctrv::daemonize(error, child)) { report_error(error); return 1; }
+        // 守护子进程：继续往下走主循环；父进程只等它写好 pid 文件。
+        if (::getpid() != child) {
+            for (int i = 0; i < 100; ++i) {
+                pid_t reported = 0;
+                if (ctrv::is_daemon_running(ctrv::default_pid_file(), reported) && reported == child) {
+                    std::cout << "ctrv started in background (pid " << child << ")\n"
+                                 "  tray icon in the desktop panel; ctrv --quit to stop\n";
+                    return 0;
+                }
+                if (::kill(child, 0) != 0) {
+                    pid_t reported = 0;
+                    if (ctrv::is_daemon_running(ctrv::default_pid_file(), reported) && reported != child) {
+                        std::cout << "ctrv already running (pid " << reported << ")\n";
+                        return 0;
+                    }
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            report_error("daemon exited before startup (check --debug log)");
+            return 1;
+        }
+    }
+    {
+        pid_t existing = 0;
+        if (!ctrv::acquire_single_instance(ctrv::default_pid_file(), single_instance_fd, existing, error)) {
+            if (existing > 1) {
+                std::cout << "ctrv already running (pid " << existing << ")\n";
+                return 0;
+            }
+            report_error(error);
+            return 1;
+        }
+    }
+#endif
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
+#ifndef _WIN32
+    std::signal(SIGHUP, handle_signal);
+#endif
 
     ctrv::SerialPort serial;
     if (!serial.open(settings, error)) {
@@ -695,6 +778,9 @@ int main(int argc, char** argv) {
     sender.cancel();
     tray.destroy();
     serial.close();
+#if defined(__linux__)
+    ctrv::release_single_instance(single_instance_fd);
+#endif
     if (debug_enabled) debug_log.write("INFO", "process stopped");
     return 0;
 }

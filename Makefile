@@ -1,6 +1,6 @@
 CXX ?= c++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Wpedantic
-CPPFLAGS += -Iinclude -DCTRV_VERSION=\"0.1.4\"
+CPPFLAGS += -Iinclude -DCTRV_VERSION=\"0.1.6\"
 
 ifeq ($(OS),Windows_NT)
 PLATFORM_SOURCE := src/platform/windows/clipboard_win32.cpp
@@ -29,7 +29,7 @@ OBJCXXFLAGS :=
 endif
 endif
 
-APP_SOURCES := src/main.cpp src/debug_log.cpp src/config.cpp src/protocol.cpp src/file_transfer.cpp src/serial_port.cpp $(PLATFORM_SOURCE) $(RUNTIME_SOURCE)
+APP_SOURCES := src/main.cpp src/daemon.cpp src/debug_log.cpp src/config.cpp src/protocol.cpp src/file_transfer.cpp src/serial_port.cpp $(PLATFORM_SOURCE) $(RUNTIME_SOURCE)
 
 .PHONY: all test clean
 
@@ -48,7 +48,9 @@ build/config_test: src/config.cpp src/serial_port.cpp tests/config_test.cpp incl
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/config.cpp src/serial_port.cpp tests/config_test.cpp $(FS_LIBS) -o $@
 
 ifneq ($(OS),Windows_NT)
-all: build/serial_port_test
+all: build/serial_port_test build/daemon_test
+build/daemon_test: src/daemon.cpp tests/daemon_test.cpp include/ctrv/daemon.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/daemon.cpp tests/daemon_test.cpp $(FS_LIBS) -o $@
 build/serial_port_test: src/serial_port.cpp tests/serial_port_test.cpp include/ctrv/serial_port.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/serial_port.cpp tests/serial_port_test.cpp -lutil $(FS_LIBS) -o $@
 ifeq ($(UNAME_S),Linux)
@@ -66,6 +68,7 @@ test: build/protocol_test build/file_transfer_test build/config_test
 	./build/file_transfer_test
 	./build/config_test
 	if [ -x build/serial_port_test ]; then ./build/serial_port_test; fi
+	if [ -x build/daemon_test ]; then ./build/daemon_test; fi
 	if [ -x build/autostart_test ]; then ./build/autostart_test; fi
 
 clean:
