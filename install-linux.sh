@@ -11,6 +11,9 @@ mkdir -p "$HOME/.local/bin" \
          "$HOME/.local/share/icons/hicolor/scalable/apps"
 cp build/ctrv "$HOME/.local/bin/ctrv"
 cp resources/ctrv.svg "$HOME/.local/share/icons/hicolor/scalable/apps/ctrv.svg"
+mkdir -p "$HOME/.local/share/icons/hicolor/48x48/apps" "$HOME/.local/share/icons/hicolor/32x32/apps"
+rsvg-convert -w 48 -h 48 resources/ctrv.svg -o "$HOME/.local/share/icons/hicolor/48x48/apps/ctrv.png" 2>/dev/null || true
+rsvg-convert -w 32 -h 32 resources/ctrv.svg -o "$HOME/.local/share/icons/hicolor/32x32/apps/ctrv.png" 2>/dev/null || true
 
 "$HOME/.local/bin/ctrv" --install-autostart
 "$HOME/.local/bin/ctrv" --quit >/dev/null 2>&1 || true

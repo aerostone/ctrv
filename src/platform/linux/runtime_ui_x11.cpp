@@ -6,6 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdarg>
+#include <chrono>
+#include <cstdio>
+#include <thread>
 #include <cerrno>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -126,7 +130,7 @@ int probe_xft_abi(const XftSymbols& xft) {
                     if (font) {
                         void* visual = DefaultVisual(probe, screen);
                         unsigned long colormap = DefaultColormap(probe, screen);
-                        unsigned char white_buf[64] = {};
+                        unsigned char white_buf[256] = {};
                         if (xft.color_alloc_name(probe, visual, colormap, "#FFFFFF",
                                                  static_cast<void*>(white_buf)) == 1) {
                             // 离屏 Pixmap 绘制 + 读像素: 窗口映射到屏外时服务器
@@ -276,6 +280,149 @@ struct XftText {
     }
 };
 
+// ---------------------------------------------------------------------------
+// StatusNotifierItem (D-Bus)：UOS 的 dde-dock 只认 D-Bus 托盘，
+// XEMBED selection 虽然存在但从不收养窗口。libdbus 用 dlopen 按 ABI
+// 解析（同 Xft），不依赖 libdbus-1-dev 开发头文件。
+// ---------------------------------------------------------------------------
+// ── libayatana-appindicator 托盘（dlopen，无需头文件/链接）──
+// 内部处理 XEMBED + StatusNotifierItem，dde-dock 直接认。
+struct AiSymbols {
+    void* gtk = nullptr, * gobj = nullptr, * ai = nullptr;
+    int (*gtk_init)(int*, char***) = nullptr;
+    int (*gtk_main_iteration_do)(int) = nullptr;
+    void* (*gtk_menu_new)() = nullptr;
+    void (*gtk_menu_append)(void*, void*) = nullptr; // gtk_menu_shell_append
+    void (*gtk_widget_show_all)(void*) = nullptr;
+    void* (*gtk_menu_item_new_with_label)(const char*) = nullptr;
+    void* (*gtk_separator_menu_item_new)() = nullptr;
+    void* (*gtk_check_menu_item_new_with_label)(const char*) = nullptr;
+    void (*gtk_check_menu_item_set_active)(void*, int) = nullptr;
+    void (*gtk_widget_destroy)(void*) = nullptr;
+    unsigned long (*g_signal_connect)(void*, const char*, void*, void*, void*, int) = nullptr; // g_signal_connect_data
+    void (*g_object_unref)(void*) = nullptr;
+    void* (*app_indicator_new)(const char*, const char*, int) = nullptr;
+    void (*app_indicator_set_status)(void*, int) = nullptr;
+    void (*app_indicator_set_icon_full)(void*, const char*, const char*) = nullptr;
+    void (*app_indicator_set_icon_theme_path)(void*, const char*) = nullptr;
+    void (*app_indicator_set_menu)(void*, void*) = nullptr;
+    void (*app_indicator_set_label)(void*, const char*, const char*) = nullptr;
+    bool load() {
+        auto r = [](void* h, const char* n) { return dlsym(h, n); };
+        gtk = dlopen("libgtk-3.so.0", RTLD_NOW | RTLD_GLOBAL);
+        gobj = dlopen("libgobject-2.0.so.0", RTLD_NOW | RTLD_GLOBAL);
+        ai = dlopen("libayatana-appindicator3.so.1", RTLD_NOW | RTLD_GLOBAL);
+        if (!ai) ai = dlopen("libappindicator3.so.1", RTLD_NOW | RTLD_GLOBAL);
+        if (!gtk || !gobj || !ai) return false;
+        gtk_init = reinterpret_cast<decltype(gtk_init)>(r(gtk, "gtk_init"));
+        gtk_main_iteration_do = reinterpret_cast<decltype(gtk_main_iteration_do)>(r(gtk, "gtk_main_iteration_do"));
+        gtk_menu_new = reinterpret_cast<decltype(gtk_menu_new)>(r(gtk, "gtk_menu_new"));
+        gtk_menu_append = reinterpret_cast<decltype(gtk_menu_append)>(r(gtk, "gtk_menu_shell_append"));
+        gtk_widget_show_all = reinterpret_cast<decltype(gtk_widget_show_all)>(r(gtk, "gtk_widget_show_all"));
+        gtk_menu_item_new_with_label = reinterpret_cast<decltype(gtk_menu_item_new_with_label)>(r(gtk, "gtk_menu_item_new_with_label"));
+        gtk_separator_menu_item_new = reinterpret_cast<decltype(gtk_separator_menu_item_new)>(r(gtk, "gtk_separator_menu_item_new"));
+        gtk_check_menu_item_new_with_label = reinterpret_cast<decltype(gtk_check_menu_item_new_with_label)>(r(gtk, "gtk_check_menu_item_new_with_label"));
+        gtk_check_menu_item_set_active = reinterpret_cast<decltype(gtk_check_menu_item_set_active)>(r(gtk, "gtk_check_menu_item_set_active"));
+        gtk_widget_destroy = reinterpret_cast<decltype(gtk_widget_destroy)>(r(gtk, "gtk_widget_destroy"));
+        g_signal_connect = reinterpret_cast<decltype(g_signal_connect)>(r(gobj, "g_signal_connect_data"));
+        g_object_unref = reinterpret_cast<decltype(g_object_unref)>(r(gobj, "g_object_unref"));
+        app_indicator_new = reinterpret_cast<decltype(app_indicator_new)>(r(ai, "app_indicator_new"));
+        app_indicator_set_status = reinterpret_cast<decltype(app_indicator_set_status)>(r(ai, "app_indicator_set_status"));
+        app_indicator_set_icon_full = reinterpret_cast<decltype(app_indicator_set_icon_full)>(r(ai, "app_indicator_set_icon_full"));
+        app_indicator_set_icon_theme_path = reinterpret_cast<decltype(app_indicator_set_icon_theme_path)>(r(ai, "app_indicator_set_icon_theme_path"));
+        app_indicator_set_menu = reinterpret_cast<decltype(app_indicator_set_menu)>(r(ai, "app_indicator_set_menu"));
+        app_indicator_set_label = reinterpret_cast<decltype(app_indicator_set_label)>(r(ai, "app_indicator_set_label"));
+        return gtk_init && gtk_main_iteration_do && gtk_menu_new && gtk_menu_append &&
+               gtk_widget_show_all && gtk_menu_item_new_with_label && gtk_separator_menu_item_new &&
+               gtk_check_menu_item_new_with_label && gtk_check_menu_item_set_active &&
+               gtk_widget_destroy && g_signal_connect && g_object_unref &&
+               app_indicator_new && app_indicator_set_status && app_indicator_set_icon_full &&
+               app_indicator_set_menu && app_indicator_set_label;
+    }
+    void unload() {
+        if (ai) dlclose(ai);
+        if (gobj) dlclose(gobj);
+        if (gtk) dlclose(gtk);
+        ai = gobj = gtk = nullptr;
+    }
+};
+
+struct AiState {
+    AiSymbols sym;
+    void* indicator = nullptr;
+    void* menu = nullptr;
+    UiAction pending = UiAction::NoAction;
+    std::string status, detail, last_status, last_detail;
+    bool paused = false, autostart = false, last_paused = false, last_autostart = false;
+    bool menu_built = false;
+};
+
+struct AiItem { AiState* s; UiAction action; };
+void ai_on_activate(void*, void* data) {
+    auto* it = static_cast<AiItem*>(data);
+    it->s->pending = it->action;
+}
+
+void ai_build_menu(AiState* s) {
+    if (s->menu) { s->sym.gtk_widget_destroy(s->menu); s->menu = nullptr; }
+    void* menu = s->sym.gtk_menu_new();
+    auto add = [&](void* item, UiAction action) {
+        s->sym.g_signal_connect(item, "activate", reinterpret_cast<void*>(ai_on_activate),
+                                new AiItem{s, action}, nullptr, 0);
+        s->sym.gtk_menu_append(menu, item);
+    };
+    auto label = [&](const std::string& text, bool sensitive) {
+        void* item = s->sym.gtk_menu_item_new_with_label(text.c_str());
+        if (!sensitive) { /* 灰色行用普通项即可 */ }
+        return item;
+    };
+    add(label("连接状态: " + s->status, false), UiAction::NoAction);
+    add(label(s->detail, false), UiAction::NoAction);
+    s->sym.gtk_menu_append(menu, s->sym.gtk_separator_menu_item_new());
+    add(label(s->paused ? "恢复剪贴板同步" : "暂停剪贴板同步", true), UiAction::TogglePause);
+    void* check = s->sym.gtk_check_menu_item_new_with_label("登录时启动");
+    s->sym.gtk_check_menu_item_set_active(check, s->autostart ? 1 : 0);
+    add(check, UiAction::ToggleAutostart);
+    s->sym.gtk_menu_append(menu, s->sym.gtk_separator_menu_item_new());
+    add(label("退出 CTRV", true), UiAction::Quit);
+    add(label(std::string("CTRV v") + CTRV_VERSION, false), UiAction::NoAction);
+    s->sym.gtk_widget_show_all(menu);
+    s->sym.app_indicator_set_menu(s->indicator, menu);
+    s->menu = menu;
+    s->menu_built = true;
+}
+
+bool ai_init(AiState* s, std::string* stage = nullptr) {
+    auto fail = [&](const char* n) { if (stage) *stage = n; return false; };
+    if (!s->sym.load()) return fail("dlopen");
+    char* argv_storage[] = {(char*)"ctrv", nullptr};
+    char** argv = argv_storage;
+    int argc = 1;
+    if (!s->sym.gtk_init(&argc, &argv)) { s->sym.unload(); return fail("gtk_init"); }
+    s->indicator = s->sym.app_indicator_new("ctrv", "ctrv", 1 /* APPLICATIONS */);
+    if (!s->indicator) { s->sym.unload(); return fail("app_indicator_new"); }
+    const char* home = std::getenv("HOME");
+    if (home) {
+        const std::string theme = std::string(home) + "/.local/share/icons";
+        s->sym.app_indicator_set_icon_theme_path(s->indicator, theme.c_str());
+    }
+    s->sym.app_indicator_set_icon_full(s->indicator, "ctrv", "CTRV");
+    s->sym.app_indicator_set_label(s->indicator, "CTRV", "");
+    s->sym.app_indicator_set_status(s->indicator, 1 /* ACTIVE */);
+    ai_build_menu(s);
+    return true;
+}
+
+void ai_shutdown(AiState* s) {
+    if (s->indicator) {
+        s->sym.app_indicator_set_status(s->indicator, 0 /* PASSIVE */);
+        if (s->menu) { s->sym.gtk_widget_destroy(s->menu); s->menu = nullptr; }
+        s->sym.g_object_unref(s->indicator);
+        s->indicator = nullptr;
+    }
+    s->sym.unload();
+}
+
 std::string desktop_escape(const std::string& value) {
     std::string result = "\"";
     for (char c : value) {
@@ -345,6 +492,8 @@ struct TrayIcon::Impl {
     int menu_x = 0;
     int menu_y = 0;
     bool menu_open = false;
+    AiState* sni = nullptr;
+    bool sni_active = false;
     bool widget_mode = false;  // 无 XEMBED 托盘管理器时：桌面小窗而非托盘图标
     bool no_owner_at_create = false;  // 仅此情况才允许"后来出现管理器"时切回托盘
     unsigned int owner_checks = 0;
@@ -412,6 +561,14 @@ void apply_widget_properties(Display* display, Window window) {
 } // namespace
 
 bool TrayIcon::create(const std::string& status, std::string& error) {
+    if (impl_->sni_active) return true;
+    // 优先 D-Bus StatusNotifierItem（dde-dock 真正的托盘）；成功则不建 X 窗口。
+    if (!impl_->sni) impl_->sni = new AiState();
+    impl_->sni->status = status;
+    std::string stage;
+    if (ai_init(impl_->sni, &stage)) { impl_->sni_active = true; return true; }
+    std::fprintf(stderr, "ctrv: appindicator unavailable (%s), falling back to XEMBED/widget\n", stage.c_str());
+    impl_->sni_active = false;
     if (impl_->display) return true;
     // Xft ABI 探测必须在父进程持有 X 连接之前: fork 出的探测子进程若继承
     // 一个已经交换过协议数据的 X 连接, Xlib 全局状态不一致, 子进程的
@@ -563,6 +720,23 @@ void draw_menu(TrayIcon::Impl* self) {
 
 UiAction TrayIcon::poll(const std::string& status, const std::string& detail,
                         bool paused, bool autostart) {
+    if (impl_->sni_active && impl_->sni) {
+        auto* s = impl_->sni;
+        s->status = status;
+        s->detail = detail;
+        s->paused = paused;
+        s->autostart = autostart;
+        if (!s->menu_built || s->status != s->last_status || s->detail != s->last_detail ||
+            s->paused != s->last_paused || s->autostart != s->last_autostart) {
+            ai_build_menu(s);
+            s->last_status = s->status; s->last_detail = s->detail;
+            s->last_paused = s->paused; s->last_autostart = s->autostart;
+        }
+        for (int i = 0; i < 20 && s->sym.gtk_main_iteration_do(0); ++i) {}
+        const UiAction action = s->pending;
+        s->pending = UiAction::NoAction;
+        return action;
+    }
     if (!impl_->display) return UiAction::NoAction;
     impl_->status = status;
     impl_->detail = detail;
@@ -738,7 +912,15 @@ UiAction TrayIcon::poll(const std::string& status, const std::string& detail,
 }
 
 void TrayIcon::destroy() noexcept {
-    if (!impl_ || !impl_->display) return;
+    if (!impl_) return;
+    if (impl_->sni_active && impl_->sni) {
+        ai_shutdown(impl_->sni);
+        delete impl_->sni;
+        impl_->sni = nullptr;
+        impl_->sni_active = false;
+        return;
+    }
+    if (!impl_->display) return;
     // XftDraw 必须在宿主窗口销毁之前释放: 窗口销毁时服务器已释放其
     // Picture, 之后再 XftDrawDestroy 会触发 RenderBadPicture (默认错误
     // 处理程序直接 exit(1), 导致 CTRV 正常退出也返回非零码)。
